@@ -3,13 +3,9 @@ name: execute
 description: Use for Ralph's execution phase in beads-tracked projects to implement the current spec and plan while keeping beads, docs, and tests current.
 ---
 
-Study the following files in order to understand the project:
+First, run through the "prepare" skill. 
 
-1. **[README.md](README.md)** - Project overview, features, and configuration
-2. **[DEVELOPERS.md](DEVELOPERS.md)** - Build setup, development workflow, and testing
-3. **[docs/README.md](docs/README.md)** - Documentation index and navigation
-
-Finally run `bd prime` to understand our beads workflow.
+Then, run `bd prime` to understand our beads workflow.
 
 Next, study [the plan](.ralph/plans/EXECUTION_PLAN.md).  The plan describes the implementation steps for the current [spec doc](.ralph/plans/SPECIFICATION.md).  Study both of these files.   This will get you up to speed on where we are, what we are working on and what's left to do.
 
