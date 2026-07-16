@@ -237,7 +237,7 @@ while [[ $attempt -le $MAX_ATTEMPTS ]]; do
   status=$?
 
   if [[ $status -eq 130 ]]; then
-    exit 0
+    exit 130
   fi
 
   if [[ $status -eq 0 ]]; then
@@ -310,7 +310,7 @@ while [[ $attempt -le $MAX_ATTEMPTS ]]; do
   status=$?
 
   if [[ $status -eq 130 ]]; then
-    exit 0
+    exit 130
   fi
 
   if [[ $status -eq 0 ]]; then
@@ -333,7 +333,7 @@ sigint_exit=$?
 set -e
 
 sigint_attempts="$(grep -c "^attempt$" "$RETRY_LOG")"
-[[ "$sigint_exit" == "0" ]] && pass "exits 0 on code 130" || { echo "FAIL: expected exit 0, got $sigint_exit"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
+[[ "$sigint_exit" == "130" ]] && pass "exits 130 on code 130" || { echo "FAIL: expected exit 130, got $sigint_exit"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
 [[ "$sigint_attempts" == "1" ]] && pass "only 1 attempt before exit" || { echo "FAIL: expected 1 attempt, got $sigint_attempts"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
 
 # --- Test 5: No retry in interactive mode ---
@@ -361,7 +361,7 @@ fi
 status=$?
 
 if [[ $status -eq 130 ]]; then
-  exit 0
+  exit 130
 fi
 if [[ $status -ne 0 ]]; then
   exit 1
@@ -425,7 +425,7 @@ while [[ $attempt -le $MAX_ATTEMPTS ]]; do
   status=$?
 
   if [[ $status -eq 130 ]]; then
-    exit 0
+    exit 130
   fi
 
   if [[ $status -eq 0 ]]; then

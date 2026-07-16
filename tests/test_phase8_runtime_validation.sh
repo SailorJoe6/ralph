@@ -235,6 +235,33 @@ assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "fake-claude-s
 assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "DIAGNOSTIC" "unattended diagnostic captured"
 assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "FINAL: All 4 attempts failed" "unattended final failure message"
 assert_contains "$(cat "$PROJECT2/.ralph/logs/ERROR_LOG.md")" "fake-claude-stderr" "unattended error capture"
+assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "!!! RALPH FAILURE: unattended pass 1 after 4 attempts" "unattended failure marker in execution log"
+assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "Ralph: last error lines before ERROR_LOG is overwritten:" "unattended error tail label in execution log"
+assert_contains "$(cat "$PROJECT2/.ralph/logs/EXECUTION_LOG.md")" "fake-claude-stderr" "unattended error tail copied to execution log"
+assert_contains "$RUN_STDERR" "Ralph: unattended pass 1 after 4 attempts failed with exit code 7." "unattended failure summary on stderr"
+assert_contains "$RUN_STDERR" "Ralph: execution log:" "unattended failure points to execution log"
+assert_contains "$RUN_STDERR" "Ralph: error log:" "unattended failure points to error log"
+
+# Case 3a: unattended SIGINT exits visibly with 130 instead of silent success.
+HOME2I="$TMP_ROOT/home-unattended-interrupt"
+PROJECT2I="$TMP_ROOT/project-unattended-interrupt"
+FAKE_BIN2I="$TMP_ROOT/fake-bin-unattended-interrupt"
+mkdir -p "$HOME2I" "$PROJECT2I/.ralph/prompts" "$PROJECT2I/.ralph/plans" "$FAKE_BIN2I"
+cat > "$FAKE_BIN2I/codex" <<'EOF_FAKE_CODEX_INTERRUPT'
+#!/usr/bin/env bash
+echo "task interrupted" >&2
+exit 130
+EOF_FAKE_CODEX_INTERRUPT
+chmod +x "$FAKE_BIN2I/codex"
+printf 'execute prompt\n' > "$PROJECT2I/.ralph/prompts/execute.md"
+printf 'handoff prompt\n' > "$PROJECT2I/.ralph/prompts/handoff.md"
+printf 'spec\n' > "$PROJECT2I/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2I/.ralph/plans/EXECUTION_PLAN.md"
+
+run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" "$START_BIN" --codex --unattended
+assert_eq "$RUN_STATUS" "130" "unattended interrupt exit status"
+assert_contains "$RUN_STDERR" "Ralph interrupted by Codex/Claude stderr. Exiting with status 130." "unattended interrupt message"
+assert_contains "$(cat "$PROJECT2I/.ralph/logs/EXECUTION_LOG.md")" "Exiting with status 130" "unattended interrupt logged"
 
 # Case 3b: --unattended outside execute phase stays interactive and suppresses the unattended banner.
 HOME2B="$TMP_ROOT/home-unattended-plan"
@@ -736,8 +763,12 @@ printf '%s\n' "$count" > "$COUNT_FILE"
   done
   printf '\n'
 } >> "$ARGS_LOG"
+if [[ "$count" == "2" ]]; then
+  echo "codex handoff failed" >&2
+  exit 7
+fi
 if [[ "$count" == "3" ]]; then
-  echo "codex handoff stop" >&2
+  echo "codex execute stop" >&2
   exit 7
 fi
 exit 0
@@ -772,6 +803,8 @@ assert_not_contains "$CODEX_HANDOFF_EXEC_FIRST" "[name: execute]" "interactive C
 assert_contains "$CODEX_HANDOFF_CALL" "[exec][resume][--last][codex handoff prompt]" "interactive Codex handoff resumes with stripped prompt body"
 assert_not_contains "$CODEX_HANDOFF_CALL" "[name: handoff]" "interactive Codex handoff strips frontmatter"
 assert_contains "$CODEX_HANDOFF_EXEC_SECOND" "[codex execute prompt]" "interactive Codex subsequent execute still uses stripped prompt body"
+assert_contains "$RUN_STDERR" "Warning: Handoff failed with status 7; continuing Ralph loop." "interactive Codex handoff failure is visible and non-fatal"
+assert_contains "$RUN_STDERR" "!!! RALPH FAILURE: handoff" "interactive Codex handoff failure summary is visible"
 
 run_start "$PROJECT5A" "$HOME5A" "$FAKE_BIN5A" "$START_BIN" --teammate-mode invalid
 assert_eq "$RUN_STATUS" "2" "--teammate-mode invalid exit status"

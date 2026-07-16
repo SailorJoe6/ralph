@@ -27,7 +27,12 @@ PASS=0
 RESUME_PENDING=0
 LEGACY_PROMPT_LAYOUT_WARNED=0
 
-trap 'exit 0' INT
+handle_ctrl_c() {
+  echo "Ralph interrupted by Ctrl+C (SIGINT)." >&2
+  exit 130
+}
+
+trap handle_ctrl_c INT
 
 print_runtime_usage_summary() {
   cat >&2 <<'EOF'
@@ -534,6 +539,59 @@ capture_diagnostic() {
   } >> "$execution_log"
 }
 
+print_failure_summary() {
+  local exit_code="$1"
+  local error_log="$2"
+  local execution_log="$3"
+  local context="$4"
+  local temp_summary
+
+  temp_summary="$(mktemp 2>/dev/null || printf '%s\n' "${execution_log}.summary.$$")"
+
+  local signal_name
+  signal_name="$(map_signal_name "$exit_code")"
+  local exit_display="$exit_code"
+  if [[ -n "$signal_name" ]]; then
+    exit_display="$exit_code ($signal_name)"
+  fi
+
+  {
+    printf '\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n'
+    printf '!!! RALPH FAILURE: %s\n' "$context"
+    printf '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n'
+    printf 'Ralph: %s failed with exit code %s.\n' "$context" "$exit_display"
+    printf 'Ralph: execution log: %s\n' "$execution_log"
+    printf 'Ralph: error log: %s\n' "$error_log"
+    if [[ -f "$error_log" && -s "$error_log" ]]; then
+      printf '\nRalph: last error lines before ERROR_LOG is overwritten:\n'
+      tail -20 "$error_log" 2>/dev/null || true
+    elif [[ -f "$execution_log" && -s "$execution_log" ]]; then
+      printf '\nRalph: last execution lines:\n'
+      tail -20 "$execution_log" 2>/dev/null || true
+    else
+      printf '\nRalph: no log output was captured.\n'
+    fi
+    printf '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n'
+  } > "$temp_summary"
+
+  cat "$temp_summary" >&2
+  if [[ -n "$execution_log" ]]; then
+    cat "$temp_summary" >> "$execution_log" 2>/dev/null || true
+  fi
+  rm -f "$temp_summary"
+}
+
+exit_for_interrupt() {
+  local source="$1"
+  local message="Ralph interrupted by ${source}. Exiting with status 130."
+
+  echo "$message" >&2
+  if [[ -n "${EXECUTION_LOG:-}" ]]; then
+    printf '\n--- %s ---\n' "$message" >> "$EXECUTION_LOG" 2>/dev/null || true
+  fi
+  exit 130
+}
+
 run_codex() {
   local noninteractive="$1"
   local prompt_text="$2"
@@ -746,16 +804,16 @@ while :; do
 
       if [[ -f "$ERROR_LOG" ]]; then
         if interrupt_detected_in_error_log "$ERROR_LOG" "$error_offset"; then
-          exit 0
+          exit_for_interrupt "Codex/Claude stderr"
         fi
       fi
       if [[ -f "$EXECUTION_LOG" ]]; then
         if interrupt_detected_in_output_log "$EXECUTION_LOG" "$output_offset"; then
-          exit 0
+          exit_for_interrupt "Codex/Claude output"
         fi
       fi
       if [[ $status -eq 130 ]]; then
-        exit 0
+        exit_for_interrupt "child process SIGINT"
       fi
 
       if [[ $status -eq 0 ]]; then
@@ -769,6 +827,7 @@ while :; do
 
     if [[ $status -ne 0 ]]; then
       printf '\n--- FINAL: All %d attempts failed for pass %d. Exiting. ---\n' "$MAX_ATTEMPTS" "$PASS" >> "$EXECUTION_LOG"
+      print_failure_summary "$status" "$ERROR_LOG" "$EXECUTION_LOG" "unattended pass $PASS after $MAX_ATTEMPTS attempts"
       exit 1
     fi
 
@@ -782,7 +841,7 @@ while :; do
     RESUME_PENDING=0
 
     if [[ $status -eq 130 ]]; then
-      exit 0
+      exit_for_interrupt "child process SIGINT"
     fi
     if [[ $status -ne 0 ]]; then
       if [[ $USE_CODEX -eq 1 ]]; then
@@ -880,11 +939,15 @@ while :; do
             echo "DEBUG: codex exited with status $handoff_status" >&2
             if [[ -f "$ERROR_LOG" ]]; then
               if tail -c "+$((error_offset + 1))" "$ERROR_LOG" | grep -q "task interrupted"; then
-                exit 0
+                exit_for_interrupt "handoff output"
               fi
             fi
             if [[ $handoff_status -ne 0 ]]; then
-              exit 0  # Exit cleanly on any non-zero (including SIGINT)
+              if [[ $handoff_status -eq 130 ]]; then
+                exit_for_interrupt "handoff child process SIGINT"
+              fi
+              echo "Warning: Handoff failed with status $handoff_status; continuing Ralph loop." >&2
+              print_failure_summary "$handoff_status" "$ERROR_LOG" "$EXECUTION_LOG" "handoff"
             fi
           else
             handoff_claude_flags=("${PERM_CLAUDE_FLAGS[@]}")
