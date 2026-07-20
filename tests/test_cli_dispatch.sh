@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export RALPH_SKIP_UPDATE_CHECK=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RALPH_BIN="$(cd "$SCRIPT_DIR/.." && pwd)/ralph"

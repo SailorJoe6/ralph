@@ -349,11 +349,25 @@ These paths are configurable via `.env` or environment variables.
 
 ## Updating Ralph
 
-Update the installed runtime and refresh the wrapper/template:
+On startup, Ralph checks its configured upstream branch at most once per hour.
+When the checkout is behind, interactive runs offer to pull the latest changes
+with `--ff-only` and then restart the requested command. Non-interactive runs
+print an update warning without prompting. Ralph never pulls a dirty or diverged
+checkout, and a failed or timed-out update check does not block startup.
+
+The startup-only environment controls are:
+
+- `RALPH_SKIP_UPDATE_CHECK=1` - Disable the update check for the invocation.
+- `RALPH_UPDATE_CHECK_INTERVAL_SECONDS` - Cache interval (default: `3600`; use
+  `0` to check every invocation).
+- `RALPH_UPDATE_FETCH_TIMEOUT_SECONDS` - Fetch timeout (default: `8`).
+
+You can still update the installed runtime and refresh the wrapper/template
+manually:
 
 ```bash
 cd ~/.local/share/ralph
-git pull origin main
+git pull --ff-only origin main
 ./install
 ```
 

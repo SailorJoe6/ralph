@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [[ "${1:-}" == "-C" ]]; then
+  shift 2
+fi
+
+command_name="${1:-}"
+shift || true
+
+case "$command_name" in
+  rev-parse)
+    case "${1:-}" in
+      --is-inside-work-tree)
+        echo true
+        ;;
+      --abbrev-ref)
+        echo origin/main
+        ;;
+      --absolute-git-dir)
+        echo "$FAKE_GIT_DIR"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  symbolic-ref)
+    echo main
+    ;;
+  config)
+    case "${@: -1}" in
+      branch.main.remote)
+        echo origin
+        ;;
+      branch.main.merge)
+        echo refs/heads/main
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  fetch)
+    printf 'fetch\n' >> "$FAKE_GIT_DIR/calls"
+    if [[ "$RALPH_UPDATE_TEST_SCENARIO" == "fetch-timeout" ]]; then
+      sleep 5
+    fi
+    if [[ "$RALPH_UPDATE_TEST_SCENARIO" == "fetch-failure" ]]; then
+      exit 1
+    fi
+    ;;
+  rev-list)
+    case "$RALPH_UPDATE_TEST_SCENARIO" in
+      current)
+        printf '0\t0\n'
+        ;;
+      diverged)
+        printf '2\t3\n'
+        ;;
+      *)
+        printf '0\t3\n'
+        ;;
+    esac
+    ;;
+  status)
+    if [[ "$RALPH_UPDATE_TEST_SCENARIO" == "dirty" ]]; then
+      echo ' M ralph'
+    fi
+    ;;
+  pull)
+    printf 'pull\n' >> "$FAKE_GIT_DIR/calls"
+    if [[ "$RALPH_UPDATE_TEST_SCENARIO" == "pull-failure" ]]; then
+      exit 1
+    fi
+    touch "$FAKE_GIT_DIR/pulled"
+    ;;
+  *)
+    echo "Unexpected fake git invocation: $command_name $*" >&2
+    exit 1
+    ;;
+esac

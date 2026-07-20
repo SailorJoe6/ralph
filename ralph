@@ -7,6 +7,132 @@ START_SCRIPT="$SCRIPT_DIR/start"
 INIT_SCRIPT="$SCRIPT_DIR/init"
 UPGRADE_SCRIPT="$SCRIPT_DIR/upgrade"
 
+ralph_run_with_timeout() {
+  local timeout_seconds="$1"
+  shift
+
+  "$@" &
+  local command_pid=$!
+  (
+    sleep "$timeout_seconds"
+    kill -TERM "$command_pid" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$command_pid" 2>/dev/null || true
+  ) &
+  local timer_pid=$!
+  local status=0
+
+  wait "$command_pid" || status=$?
+  kill "$timer_pid" 2>/dev/null || true
+  wait "$timer_pid" 2>/dev/null || true
+  return "$status"
+}
+
+ralph_check_for_update() {
+  if [[ "${RALPH_SKIP_UPDATE_CHECK:-0}" == "1" || "${RALPH_UPDATE_REEXEC:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  if ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local branch=""
+  local upstream=""
+  local remote=""
+  local merge_ref=""
+  branch="$(git -C "$SCRIPT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [[ -z "$branch" ]]; then
+    return 0
+  fi
+  upstream="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+  remote="$(git -C "$SCRIPT_DIR" config --get "branch.${branch}.remote" 2>/dev/null || true)"
+  merge_ref="$(git -C "$SCRIPT_DIR" config --get "branch.${branch}.merge" 2>/dev/null || true)"
+  if [[ -z "$upstream" || -z "$remote" || -z "$merge_ref" ]]; then
+    return 0
+  fi
+
+  local interval_seconds="${RALPH_UPDATE_CHECK_INTERVAL_SECONDS:-3600}"
+  local timeout_seconds="${RALPH_UPDATE_FETCH_TIMEOUT_SECONDS:-8}"
+  if [[ ! "$interval_seconds" =~ ^[0-9]+$ ]]; then
+    interval_seconds=3600
+  fi
+  if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then
+    timeout_seconds=8
+  fi
+
+  local git_dir=""
+  local stamp_file=""
+  local now=""
+  local last_check="0"
+  git_dir="$(git -C "$SCRIPT_DIR" rev-parse --absolute-git-dir 2>/dev/null || true)"
+  if [[ -n "$git_dir" ]]; then
+    stamp_file="$git_dir/ralph-update-check.timestamp"
+  fi
+  now="$(date +%s)"
+  if [[ "$interval_seconds" -gt 0 && -n "$stamp_file" && -f "$stamp_file" ]]; then
+    last_check="$(<"$stamp_file")"
+    if [[ "$last_check" =~ ^[0-9]+$ && $((now - last_check)) -lt "$interval_seconds" ]]; then
+      return 0
+    fi
+  fi
+
+  local fetch_status=0
+  GIT_TERMINAL_PROMPT=0 ralph_run_with_timeout "$timeout_seconds" \
+    git -C "$SCRIPT_DIR" fetch --quiet "$remote" || fetch_status=$?
+  if [[ -n "$stamp_file" ]]; then
+    printf '%s\n' "$now" > "$stamp_file" 2>/dev/null || true
+  fi
+  if [[ "$fetch_status" -ne 0 ]]; then
+    echo "Warning: unable to check $upstream for Ralph updates; continuing with the installed version." >&2
+    return 0
+  fi
+
+  local ahead="0"
+  local behind="0"
+  read -r ahead behind < <(
+    git -C "$SCRIPT_DIR" rev-list --left-right --count "HEAD...$upstream" 2>/dev/null || printf '0 0\n'
+  )
+  if [[ ! "$ahead" =~ ^[0-9]+$ || ! "$behind" =~ ^[0-9]+$ || "$behind" -eq 0 ]]; then
+    return 0
+  fi
+
+  if [[ "$ahead" -gt 0 ]]; then
+    echo "Warning: Ralph is behind $upstream by $behind commit(s), but the checkout has diverged; update it manually." >&2
+    return 0
+  fi
+  if [[ -n "$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" ]]; then
+    echo "Warning: Ralph is behind $upstream by $behind commit(s), but the checkout is dirty; update it manually." >&2
+    return 0
+  fi
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    echo "Warning: Ralph is behind $upstream by $behind commit(s). Run 'git -C $SCRIPT_DIR pull --ff-only' to update." >&2
+    return 0
+  fi
+
+  local reply=""
+  printf 'Ralph is behind %s by %d commit(s). Pull the latest changes now? [y/N] ' "$upstream" "$behind" >&2
+  read -r reply || true
+  case "$reply" in
+    y|Y|yes|YES|Yes)
+      ;;
+    *)
+      echo "Continuing with the installed Ralph version." >&2
+      return 0
+      ;;
+  esac
+
+  local remote_branch="${merge_ref#refs/heads/}"
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$SCRIPT_DIR" pull --ff-only "$remote" "$remote_branch"; then
+    echo "Warning: Ralph update failed; continuing with the installed version." >&2
+    return 0
+  fi
+
+  echo "Ralph updated successfully. Restarting with the latest version." >&2
+  export RALPH_UPDATE_REEXEC=1
+  exec "$SCRIPT_DIR/ralph" "$@"
+}
+
 require_executable() {
   local path="$1"
   if [[ ! -x "$path" ]]; then
@@ -44,6 +170,8 @@ EOF
 print_start_alias_reminder() {
   echo "Reminder: 'ralph' is the default runtime command; 'ralph start' is an alias."
 }
+
+ralph_check_for_update "$@"
 
 require_executable "$START_SCRIPT"
 require_executable "$INIT_SCRIPT"
