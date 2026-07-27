@@ -446,7 +446,57 @@ logging section covering the saved-console-stderr rule.
 
 ## Completion State
 
-The milestone is complete only when both pushed slice commits are visible on
-`origin/main`, `ralph-xyh` is closed with test evidence, the working tree is
-clean, and every required behavior in the traceability table is automated and
-passing.
+**This milestone is COMPLETE.** Every exit condition is met:
+
+| Condition | State |
+|---|---|
+| Both slice commits on `origin/main` | Slice 1 `bdfe670`, Slice 2 `4a4764f` |
+| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa` |
+| Working tree clean and up to date | `git status --short --branch` → `## main...origin/main` |
+| Every traceability row automated and passing | All 10 rows DONE |
+
+Specification requirements 1-6 and verification requirements 1-10 are all
+implemented, documented, and covered by automated tests. The runtime behavior
+now lives in `docs/interrupts.md` and `docs/logging.md`, so the specification has
+been fully converted into project documentation.
+
+## Next Action: Archive This Cycle
+
+No implementation work remains. The only step left is the archive move, tracked
+by `ralph-aud`:
+
+1. Create `.ralph/plans/archive/reliable-interrupt-classification/`.
+2. Move `SPECIFICATION.md`, `EXECUTION_PLAN.md` (this file), and
+   `.ralph/logs/EXECUTION_LOG.md` into it — matching the three-file layout of
+   the existing `unattended-diagnostic-retry/` entry.
+3. Add this row to the `.ralph/plans/archive/README.md` table:
+   `| [Reliable interrupt classification for Codex and Claude](reliable-interrupt-classification/) | 2026-07-27 |`
+4. Commit and push.
+
+Do **not** treat the remaining open beads (`ralph-699`, `ralph-hr2`, `ralph-605`,
+`ralph-azu`, `ralph-fiq`) as part of this cycle; none are related to this
+specification. `ralph-hr2` is the pre-existing `test_update_check.sh` failure
+that this cycle's quality gate deliberately tolerated.
+
+## Constraints a Future Change Must Not Break
+
+These are the load-bearing invariants this cycle established. Re-litigating any
+of them will reintroduce a fixed bug:
+
+- **Never classify an interrupt from log text for Codex.** Codex mirrors its
+  whole transcript — diffs, source, quoted logs — onto stderr. This was the
+  original bug. Only Claude has a text fallback, and only the exact whole-line
+  marker on an already-failed result.
+- **Status is checked before text, always.** A status-0 result is successful and
+  no text may override it.
+- **Never signal a process group that equals Ralph's own.** See `ralph-daa` and
+  the Slice 2 results; doing so SIGKILLs Ralph before it can report.
+- **`set -m` is required, not stylistic, when launching an agent without
+  `setsid` and when a test signals a live Ralph.** A background child of a
+  non-interactive shell inherits `SIGINT = SIG_IGN`, which `trap` cannot
+  override. Removing it silently discards signals and hangs the suite.
+- **Operator-facing output inside the unattended handoff must go through the
+  saved console stderr (fd 9).** That block redirects fd 2 into `ERROR_LOG`, so
+  plain `>&2` writes vanish from the terminal.
+- **Retry counts (`MAX_ATTEMPTS=4`) and backoff delays (0/5/15/45s) are out of
+  scope** for interrupt work and were verified unchanged.
