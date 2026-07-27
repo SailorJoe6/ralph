@@ -19,6 +19,7 @@ YOLO=0
 RESUME_MODE=0
 RESUME_SESSION=""
 TEAMMATE_MODE=""
+PASSTHROUGH_FLAGS=()
 
 # CONTAINER_WORKDIR defaults to /<basename> if using container
 # This will be set dynamically if --container is used without --workdir
@@ -292,7 +293,18 @@ while [[ $# -gt 0 ]]; do
       echo "  --workdir <path>        Container working directory (default: /<basename>)"
       echo "  --callback <script>     Run script after each pass"
       echo "  -h, --help              Show this help message"
+      echo ""
+      echo "Any unrecognized flags (starting with - or --) are passed through to the CLI agent."
       exit 0
+      ;;
+    -*)
+      PASSTHROUGH_FLAGS+=("$1")
+      # If next arg exists and doesn't look like a flag, treat it as this flag's value
+      if [[ $# -ge 2 && ! "$2" =~ ^- ]]; then
+        PASSTHROUGH_FLAGS+=("$2")
+        shift
+      fi
+      shift
       ;;
     *)
       echo "Error: Unknown option: $1"
@@ -596,7 +608,7 @@ run_codex() {
   local noninteractive="$1"
   local prompt_text="$2"
 
-  local codex_cmd=(codex "${PERM_CODEX_FLAGS[@]}")
+  local codex_cmd=(codex "${PERM_CODEX_FLAGS[@]}" "${PASSTHROUGH_FLAGS[@]}")
   if [[ $RESUME_PENDING -eq 1 ]]; then
     if [[ "$noninteractive" == "1" ]]; then
       codex_cmd+=(exec resume)
@@ -642,7 +654,7 @@ run_claude() {
   local noninteractive="$1"
   local prompt_text="$2"
 
-  local claude_cmd=(claude "${PERM_CLAUDE_FLAGS[@]}")
+  local claude_cmd=(claude "${PERM_CLAUDE_FLAGS[@]}" "${PASSTHROUGH_FLAGS[@]}")
   if [[ -n "$TEAMMATE_MODE" ]]; then
     claude_cmd+=(--teammate-mode "$TEAMMATE_MODE")
   fi

@@ -160,6 +160,8 @@ Runtime options:
   --callback <script>     Run script after each pass
   -h, --help              Show this help message
 
+Any unrecognized flags (starting with - or --) are passed through to the CLI agent.
+
 Subcommands:
   start                   Alias for runtime mode
   init                    Initialize Ralph configuration for a project

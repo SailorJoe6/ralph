@@ -72,9 +72,14 @@ run_cmd "$RALPH_BIN" upgrade --project "$TMP_ROOT"
 [[ "$RUN_STATUS" == "1" ]] || { echo "Expected ralph upgrade precondition failure exit 1" >&2; exit 1; }
 assert_contains "$RUN_STDERR" "no upgradeable Ralph layout found" "upgrade precondition error"
 
+# Unknown flags starting with - are passed through to the CLI agent (not rejected by ralph)
 run_cmd "$RALPH_BIN" start --definitely-invalid
-[[ "$RUN_STATUS" == "2" ]] || { echo "Expected invalid start option to exit 2" >&2; exit 1; }
+[[ "$RUN_STATUS" != "2" ]] || { echo "Expected passthrough flag not to be rejected by ralph (exit 2)" >&2; exit 1; }
 assert_contains "$RUN_STDERR" "Reminder: 'ralph' is the default runtime command" "alias reminder on start invocation"
-assert_contains "$RUN_STDOUT$RUN_STDERR" "Unknown option: --definitely-invalid" "start unknown option passthrough"
+
+# Positional args that don't start with - are still rejected by ralph
+run_cmd "$RALPH_BIN" start notaflag
+[[ "$RUN_STATUS" == "2" ]] || { echo "Expected positional arg to exit 2" >&2; exit 1; }
+assert_contains "$RUN_STDOUT$RUN_STDERR" "Unknown option: notaflag" "positional arg rejected"
 
 echo "test_cli_dispatch.sh: PASS"
