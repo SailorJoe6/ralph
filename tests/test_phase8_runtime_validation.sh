@@ -260,8 +260,257 @@ printf 'plan\n' > "$PROJECT2I/.ralph/plans/EXECUTION_PLAN.md"
 
 run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" "$START_BIN" --codex --unattended
 assert_eq "$RUN_STATUS" "130" "unattended interrupt exit status"
-assert_contains "$RUN_STDERR" "Ralph interrupted by Codex/Claude stderr. Exiting with status 130." "unattended interrupt message"
+assert_contains "$RUN_STDERR" "Ralph interrupted by child process exit status 130 (SIGINT). Exiting with status 130." "unattended interrupt message names authoritative source"
 assert_contains "$(cat "$PROJECT2I/.ralph/logs/EXECUTION_LOG.md")" "Exiting with status 130" "unattended interrupt logged"
+
+# Case 3a-1: child status 130 is attempted exactly once (never retried).
+INTERRUPT_COUNT2I="$TMP_ROOT/unattended-interrupt-count.txt"
+cat > "$FAKE_BIN2I/codex" <<'EOF_FAKE_CODEX_INTERRUPT_COUNT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-codex 0.0.0"
+  exit 0
+fi
+: "${COUNT_FILE:?}"
+printf 'attempt\n' >> "$COUNT_FILE"
+echo "task interrupted" >&2
+exit 130
+EOF_FAKE_CODEX_INTERRUPT_COUNT
+chmod +x "$FAKE_BIN2I/codex"
+cat > "$FAKE_BIN2I/sleep" <<'EOF_FAKE_SLEEP'
+#!/usr/bin/env bash
+exit 0
+EOF_FAKE_SLEEP
+chmod +x "$FAKE_BIN2I/sleep"
+printf '' > "$INTERRUPT_COUNT2I"
+run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" env COUNT_FILE="$INTERRUPT_COUNT2I" "$START_BIN" --codex --unattended
+assert_eq "$RUN_STATUS" "130" "status-130 Codex exit status"
+assert_eq "$(wc -l < "$INTERRUPT_COUNT2I" | tr -d '[:space:]')" "1" "status-130 Codex is not retried"
+
+# Case 3a-2: successful Codex pass whose stderr transcript quotes interrupt
+# vocabulary (including a Git diff of ERROR_LOG.md) still reaches handoff and
+# the next loop step.
+HOME2S="$TMP_ROOT/home-codex-false-positive"
+PROJECT2S="$TMP_ROOT/project-codex-false-positive"
+FAKE_BIN2S="$TMP_ROOT/fake-bin-codex-false-positive"
+ARGS_LOG2S="$TMP_ROOT/codex-false-positive-args.log"
+COUNT_FILE2S="$TMP_ROOT/codex-false-positive-count.txt"
+mkdir -p "$HOME2S" "$PROJECT2S/.ralph/prompts" "$PROJECT2S/.ralph/plans" "$FAKE_BIN2S"
+cat > "$FAKE_BIN2S/codex" <<'EOF_FAKE_CODEX_FALSE_POSITIVE'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-codex 0.0.0"
+  exit 0
+fi
+: "${ARGS_LOG:?}"
+: "${COUNT_FILE:?}"
+count=0
+if [[ -f "$COUNT_FILE" ]]; then
+  count="$(cat "$COUNT_FILE")"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$COUNT_FILE"
+{
+  for arg in "$@"; do
+    printf '[%s]' "$arg"
+  done
+  printf '\n'
+} >> "$ARGS_LOG"
+# Ordinary Codex transcript noise: prose, quoted strings, and a self
+# referential diff of the error log. None of this is process control.
+cat >&2 <<'EOF_TRANSCRIPT'
+thinking: the turn was previously interrupted, so I re-read the plan
+tested the matcher against "SIGINT", "signal 2", and "task interrupted"
+diff --git a/.ralph/logs/ERROR_LOG.md b/.ralph/logs/ERROR_LOG.md
+--- a/.ralph/logs/ERROR_LOG.md
++++ b/.ralph/logs/ERROR_LOG.md
++task interrupted
++sigint
++signal 2
+task_complete
+EOF_TRANSCRIPT
+if [[ "$count" -ge 3 ]]; then
+  echo "codex false-positive loop stop" >&2
+  exit 7
+fi
+exit 0
+EOF_FAKE_CODEX_FALSE_POSITIVE
+chmod +x "$FAKE_BIN2S/codex"
+cat > "$FAKE_BIN2S/sleep" <<'EOF_FAKE_SLEEP'
+#!/usr/bin/env bash
+exit 0
+EOF_FAKE_SLEEP
+chmod +x "$FAKE_BIN2S/sleep"
+printf 'CODEX_FP_EXECUTE_TEXT\n' > "$PROJECT2S/.ralph/prompts/execute.md"
+printf 'CODEX_FP_HANDOFF_TEXT\n' > "$PROJECT2S/.ralph/prompts/handoff.md"
+printf 'spec\n' > "$PROJECT2S/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2S/.ralph/plans/EXECUTION_PLAN.md"
+
+rm -f "$ARGS_LOG2S" "$COUNT_FILE2S"
+run_start "$PROJECT2S" "$HOME2S" "$FAKE_BIN2S" env ARGS_LOG="$ARGS_LOG2S" COUNT_FILE="$COUNT_FILE2S" "$START_BIN" --codex --unattended
+assert_eq "$RUN_STATUS" "1" "successful Codex transcript continues until the later failure"
+assert_not_contains "$RUN_STDERR" "Exiting with status 130" "interrupt vocabulary in successful Codex stderr is harmless"
+CODEX_FP_EXECUTE="$(sed -n '1p' "$ARGS_LOG2S")"
+CODEX_FP_HANDOFF="$(sed -n '2p' "$ARGS_LOG2S")"
+CODEX_FP_NEXT_PASS="$(sed -n '3p' "$ARGS_LOG2S")"
+assert_contains "$CODEX_FP_EXECUTE" "[exec][CODEX_FP_EXECUTE_TEXT]" "successful Codex pass runs execute prompt"
+assert_contains "$CODEX_FP_HANDOFF" "[exec][resume]" "successful Codex pass reaches handoff"
+assert_contains "$CODEX_FP_HANDOFF" "[CODEX_FP_HANDOFF_TEXT]" "handoff receives the handoff prompt"
+assert_contains "$CODEX_FP_NEXT_PASS" "[exec][CODEX_FP_EXECUTE_TEXT]" "successful Codex pass continues into the next loop step"
+
+# Case 3a-3: backend-aware Claude classification.
+#   - status 0 with incidental interrupt vocabulary stays successful
+#   - nonzero with the exact whole-line marker exits 130 after one attempt
+#   - nonzero with the same words as prose still retries four times
+HOME2C1="$TMP_ROOT/home-claude-classification"
+PROJECT2C1="$TMP_ROOT/project-claude-classification"
+FAKE_BIN2C1="$TMP_ROOT/fake-bin-claude-classification"
+COUNT_FILE2C1="$TMP_ROOT/claude-classification-count.txt"
+mkdir -p "$HOME2C1" "$PROJECT2C1/.ralph/prompts" "$PROJECT2C1/.ralph/plans" "$FAKE_BIN2C1"
+cat > "$FAKE_BIN2C1/claude" <<'EOF_FAKE_CLAUDE_CLASSIFICATION'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-claude 0.0.0"
+  exit 0
+fi
+: "${COUNT_FILE:?}"
+printf 'attempt\n' >> "$COUNT_FILE"
+case "${CLAUDE_CASE:-}" in
+  success-with-vocabulary)
+    printf 'the turn was previously interrupted; SIGINT and signal 2 were quoted\n' >&2
+    # Second and later calls (handoff, next pass) end the loop.
+    if [[ "$(wc -l < "$COUNT_FILE" | tr -d '[:space:]')" -ge 2 ]]; then
+      exit 7
+    fi
+    exit 0
+    ;;
+  exact-marker)
+    printf 'starting work\n  Task Interrupted  \n' >&2
+    exit 1
+    ;;
+  prose-only)
+    printf 'the model said task interrupted in a sentence about interrupts\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+EOF_FAKE_CLAUDE_CLASSIFICATION
+chmod +x "$FAKE_BIN2C1/claude"
+cat > "$FAKE_BIN2C1/sleep" <<'EOF_FAKE_SLEEP'
+#!/usr/bin/env bash
+exit 0
+EOF_FAKE_SLEEP
+chmod +x "$FAKE_BIN2C1/sleep"
+printf 'CLAUDE_CLASS_EXECUTE_TEXT\n' > "$PROJECT2C1/.ralph/prompts/execute.md"
+printf 'CLAUDE_CLASS_HANDOFF_TEXT\n' > "$PROJECT2C1/.ralph/prompts/handoff.md"
+printf 'spec\n' > "$PROJECT2C1/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2C1/.ralph/plans/EXECUTION_PLAN.md"
+
+printf '' > "$COUNT_FILE2C1"
+run_start "$PROJECT2C1" "$HOME2C1" "$FAKE_BIN2C1" env COUNT_FILE="$COUNT_FILE2C1" CLAUDE_CASE=success-with-vocabulary "$START_BIN" --unattended
+assert_not_contains "$RUN_STDERR" "Exiting with status 130" "incidental Claude interrupt vocabulary is harmless"
+assert_contains "$RUN_STDERR" "!!! RALPH FAILURE:" "successful Claude pass proceeds past classification to later failure"
+
+printf '' > "$COUNT_FILE2C1"
+run_start "$PROJECT2C1" "$HOME2C1" "$FAKE_BIN2C1" env COUNT_FILE="$COUNT_FILE2C1" CLAUDE_CASE=exact-marker "$START_BIN" --unattended
+assert_eq "$RUN_STATUS" "130" "exact Claude marker exits 130"
+assert_contains "$RUN_STDERR" "Ralph interrupted by verified Claude interrupt message. Exiting with status 130." "exact Claude marker names its source"
+assert_eq "$(wc -l < "$COUNT_FILE2C1" | tr -d '[:space:]')" "1" "exact Claude marker is not retried"
+
+printf '' > "$COUNT_FILE2C1"
+run_start "$PROJECT2C1" "$HOME2C1" "$FAKE_BIN2C1" env COUNT_FILE="$COUNT_FILE2C1" CLAUDE_CASE=prose-only "$START_BIN" --unattended
+assert_eq "$RUN_STATUS" "1" "Claude prose containing interrupt words is an ordinary failure"
+assert_eq "$(wc -l < "$COUNT_FILE2C1" | tr -d '[:space:]')" "4" "Claude prose failure uses the full four-attempt schedule"
+
+# Case 3a-4: Codex never uses a text fallback. An ordinary nonzero Codex
+# failure whose stderr contains the exact marker still retries four times.
+HOME2C2="$TMP_ROOT/home-codex-no-fallback"
+PROJECT2C2="$TMP_ROOT/project-codex-no-fallback"
+FAKE_BIN2C2="$TMP_ROOT/fake-bin-codex-no-fallback"
+COUNT_FILE2C2="$TMP_ROOT/codex-no-fallback-count.txt"
+mkdir -p "$HOME2C2" "$PROJECT2C2/.ralph/prompts" "$PROJECT2C2/.ralph/plans" "$FAKE_BIN2C2"
+cat > "$FAKE_BIN2C2/codex" <<'EOF_FAKE_CODEX_NO_FALLBACK'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-codex 0.0.0"
+  exit 0
+fi
+: "${COUNT_FILE:?}"
+printf 'attempt\n' >> "$COUNT_FILE"
+printf 'task interrupted\n' >&2
+exit 7
+EOF_FAKE_CODEX_NO_FALLBACK
+chmod +x "$FAKE_BIN2C2/codex"
+cat > "$FAKE_BIN2C2/sleep" <<'EOF_FAKE_SLEEP'
+#!/usr/bin/env bash
+exit 0
+EOF_FAKE_SLEEP
+chmod +x "$FAKE_BIN2C2/sleep"
+printf 'CODEX_NO_FALLBACK_EXECUTE_TEXT\n' > "$PROJECT2C2/.ralph/prompts/execute.md"
+printf 'spec\n' > "$PROJECT2C2/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2C2/.ralph/plans/EXECUTION_PLAN.md"
+
+printf '' > "$COUNT_FILE2C2"
+run_start "$PROJECT2C2" "$HOME2C2" "$FAKE_BIN2C2" env COUNT_FILE="$COUNT_FILE2C2" "$START_BIN" --codex --unattended
+assert_eq "$RUN_STATUS" "1" "Codex has no textual interrupt fallback"
+assert_eq "$(wc -l < "$COUNT_FILE2C2" | tr -d '[:space:]')" "4" "nonzero Codex failure keeps the four-attempt schedule"
+assert_contains "$(cat "$PROJECT2C2/.ralph/logs/EXECUTION_LOG.md")" "FINAL: All 4 attempts failed" "nonzero Codex failure reaches the final summary"
+
+# Case 3a-5: current-attempt log isolation. A large pre-existing ERROR_LOG must
+# neither classify the current attempt nor hide its stderr from diagnostics.
+HOME2W="$TMP_ROOT/home-log-window"
+PROJECT2W="$TMP_ROOT/project-log-window"
+FAKE_BIN2W="$TMP_ROOT/fake-bin-log-window"
+COUNT_FILE2W="$TMP_ROOT/log-window-count.txt"
+mkdir -p "$HOME2W" "$PROJECT2W/.ralph/prompts" "$PROJECT2W/.ralph/plans" "$PROJECT2W/.ralph/logs" "$FAKE_BIN2W"
+cat > "$FAKE_BIN2W/claude" <<'EOF_FAKE_CLAUDE_LOG_WINDOW'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-claude 0.0.0"
+  exit 0
+fi
+: "${COUNT_FILE:?}"
+printf 'attempt\n' >> "$COUNT_FILE"
+printf 'current-attempt-stderr-marker\n' >&2
+exit 7
+EOF_FAKE_CLAUDE_LOG_WINDOW
+chmod +x "$FAKE_BIN2W/claude"
+cat > "$FAKE_BIN2W/sleep" <<'EOF_FAKE_SLEEP'
+#!/usr/bin/env bash
+exit 0
+EOF_FAKE_SLEEP
+chmod +x "$FAKE_BIN2W/sleep"
+printf 'LOG_WINDOW_EXECUTE_TEXT\n' > "$PROJECT2W/.ralph/prompts/execute.md"
+printf 'spec\n' > "$PROJECT2W/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2W/.ralph/plans/EXECUTION_PLAN.md"
+# Stale error log: larger than the current attempt's stderr and containing the
+# exact Claude compatibility marker on its own line.
+{
+  printf 'task interrupted\n'
+  for _ in $(seq 1 200); do
+    printf 'stale prior pass content that is much longer than this attempt\n'
+  done
+} > "$PROJECT2W/.ralph/logs/ERROR_LOG.md"
+
+printf '' > "$COUNT_FILE2W"
+run_start "$PROJECT2W" "$HOME2W" "$FAKE_BIN2W" env COUNT_FILE="$COUNT_FILE2W" "$START_BIN" --unattended
+assert_eq "$RUN_STATUS" "1" "stale error log content does not classify the current attempt"
+assert_eq "$(wc -l < "$COUNT_FILE2W" | tr -d '[:space:]')" "4" "stale marker does not shorten the retry schedule"
+LOG_WINDOW_ERROR_LOG="$(cat "$PROJECT2W/.ralph/logs/ERROR_LOG.md")"
+assert_contains "$LOG_WINDOW_ERROR_LOG" "current-attempt-stderr-marker" "current attempt stderr is captured"
+assert_not_contains "$LOG_WINDOW_ERROR_LOG" "stale prior pass content" "truncating redirection clears prior pass stderr"
+# The diagnostic block itself (not the final failure summary) must show the
+# current attempt's stderr even though the prior log was larger.
+LOG_WINDOW_DIAGNOSTIC="$(
+  awk '/--- DIAGNOSTIC \(pass 1, attempt 1\) ---/{capture=1} capture{print} /--- END DIAGNOSTIC ---/{if (capture) exit}' \
+    "$PROJECT2W/.ralph/logs/EXECUTION_LOG.md"
+)"
+assert_contains "$LOG_WINDOW_DIAGNOSTIC" "current-attempt-stderr-marker" "diagnostics show current attempt stderr despite a larger prior log"
+assert_not_contains "$LOG_WINDOW_DIAGNOSTIC" "stale prior pass content" "diagnostics exclude prior pass stderr"
 
 # Case 3b: --unattended outside execute phase stays interactive and suppresses the unattended banner.
 HOME2B="$TMP_ROOT/home-unattended-plan"

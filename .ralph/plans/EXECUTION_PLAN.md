@@ -8,9 +8,24 @@ and Claude outcomes safely and consistently. After the second, the same safety
 extends through handoff and callback boundaries, with complete documentation
 and regression coverage.
 
-The implementation bead is `ralph-xyh`. Beads remains the source of task
-status; this document records execution order, acceptance boundaries, and
-verification rather than acting as a second issue tracker.
+The implementation beads are `ralph-b6h` (Slice 1) and `ralph-6u8` (Slice 2).
+Beads remains the source of task status; this document records execution order,
+acceptance boundaries, and verification rather than acting as a second issue
+tracker.
+
+> **Bead-ID correction.** This plan was originally written against a single bead
+> `ralph-xyh`, which was never created in beads. Slice 1 is tracked by
+> `ralph-b6h` and Slice 2 by `ralph-6u8`. Read references to `ralph-xyh` below as
+> "the bead for the slice being worked".
+
+## Status
+
+- **Slice 1: COMPLETE** (commit `a05b53a`). Main-pass classification is
+  status-first and backend-aware; Codex has no text fallback; the Claude
+  fallback is an exact whole-line marker; main-pass log windows match their
+  redirection mode. Evidence is recorded under "Slice 1 results" below.
+- **Slice 2: NOT STARTED.** The standalone Codex handoff text scan at
+  `start:953` still exists and is the remaining specification gap.
 
 ## Current-State Audit
 
@@ -32,31 +47,33 @@ The audit was performed from `main` at `1c0aa7c`, which matched
 
 ### Gaps against the specification
 
-1. `start` scans `ERROR_LOG` and `EXECUTION_LOG` for broad interrupt vocabulary
-   before checking the child status. A status-0 Codex pass can therefore be
-   changed into status 130 by arbitrary transcript text.
-2. The main-pass scanners are not backend-aware. The stderr expression accepts
-   `task interrupted`, the bare word `interrupted`, `sigint`, and `signal 2`
-   for both Codex and Claude.
-3. Main-pass stderr uses truncating redirection (`2> "$ERROR_LOG"`), but the
-   scan and diagnostic code record an offset from the pre-truncation file.
-   A larger old file can cause current evidence to be skipped; a smaller old
-   file can make window semantics misleading. `EXECUTION_LOG` is appended, so
-   its byte offset is valid and should remain append-relative.
-4. The unattended Codex handoff independently scans appended stderr for
-   `task interrupted` before honoring the handoff status. It can repeat the
-   same false classification after a successful main pass.
-5. Claude's historical compatibility behavior began with the exact phrase
-   `task interrupted`, but later broadened into the shared bare-word matcher.
-   Compatibility needs an exact, line-anchored Claude-only marker and must only
-   be considered after authoritative status has ruled out success and status
-   130.
-6. Existing tests prove retry counts and status-130 handling, but do not prove
-   that successful transcript text is harmless, that the current attempt is
-   isolated after truncation, that a real Ralph-delivered SIGINT is forwarded,
-   or that handoff and callbacks are skipped after interruption.
-7. `docs/interrupts.md` and `docs/logging.md` currently describe broad log text
-   as process-control evidence and therefore document the defective behavior.
+Gaps 1, 2, 3, 5, and the main-pass parts of 6 and 7 were closed by Slice 1.
+Gap 4 and the handoff/callback parts of 6 and 7 remain open for Slice 2.
+
+1. ~~`start` scans `ERROR_LOG` and `EXECUTION_LOG` for broad interrupt
+   vocabulary before checking the child status.~~ **Closed in Slice 1.**
+2. ~~The main-pass scanners are not backend-aware.~~ **Closed in Slice 1.**
+3. ~~Main-pass stderr uses truncating redirection (`2> "$ERROR_LOG"`) but
+   records an offset from the pre-truncation file.~~ **Closed in Slice 1**:
+   `error_offset` is now fixed at 0 and `EXECUTION_LOG` remains
+   append-relative.
+4. **OPEN (Slice 2).** The interactive Codex handoff at `start:953`
+   independently scans appended stderr for `task interrupted` before honoring
+   the handoff status. It can repeat the same false classification after a
+   successful main pass. (Note: the *unattended* handoff branch has no scan; the
+   defect lives in the interactive branch, which uses the same broad substring
+   match.)
+5. ~~Claude compatibility needs an exact, line-anchored Claude-only marker
+   evaluated only after status has ruled out success and 130.~~ **Closed in
+   Slice 1** via `claude_interrupt_marker_present`.
+6. **PARTIALLY OPEN (Slice 2).** Slice 1 added coverage proving successful
+   transcript text is harmless, the current attempt is isolated after
+   truncation, Codex has no text fallback, and status 130 is non-retriable.
+   Still unproven: a real Ralph-delivered SIGINT is forwarded, and handoff and
+   callbacks are skipped after interruption.
+7. **PARTIALLY OPEN (Slice 2).** `docs/interrupts.md` and `docs/logging.md` now
+   document the main-pass model correctly. They still need the handoff-boundary
+   model.
 
 ### Implementation boundary
 
@@ -167,6 +184,66 @@ Record the focused and full-suite results in `ralph-xyh`, commit the runtime,
 tests, and updated docs together, execute the closeout sequence, and verify the
 commit is present on `origin/main` before starting Slice 2.
 
+### Slice 1 results (delivered)
+
+Implemented in `start`:
+
+- `interrupt_detected_in_error_log` and `interrupt_detected_in_output_log` were
+  replaced by `claude_interrupt_marker_present` (exact whole-line
+  `^[[:space:]]*task interrupted[[:space:]]*$`, case-insensitive) and
+  `classify_agent_outcome`, which returns
+  `interrupt-status | success | interrupt-marker | failure` in that precedence
+  order and consults text only for a nonzero, non-130 Claude result.
+- The main unattended loop now dispatches on that outcome instead of scanning
+  logs before checking status.
+- `error_offset` is fixed at 0 to match the truncating `2> "$ERROR_LOG"`
+  redirection; `output_offset` remains the pre-attempt `EXECUTION_LOG` size.
+- Interrupt messages now name the authoritative source:
+  `child process exit status 130 (SIGINT)` and
+  `verified Claude interrupt message`.
+
+Tests added (`tests/test_phase8_runtime_validation.sh` cases 3a-1 … 3a-5, and
+`tests/test_diagnostic_retry.sh` Test 7, which `awk`-extracts the two real
+helpers out of `start` so the assertions cannot drift from shipped code):
+
+| Requirement | Coverage |
+|---|---|
+| Bare `interrupted` / quoted `SIGINT` / `signal 2` / `task interrupted` in status-0 Codex stderr is harmless | Case 3a-2 fixture emits all of them plus a Git diff of `ERROR_LOG.md` |
+| Status-0 Codex reaches handoff and the next loop step | Case 3a-2 asserts the handoff call and the second execute call |
+| Status-0 Claude with incidental vocabulary stays successful | Case 3a-3 `success-with-vocabulary` |
+| Nonzero Claude with the exact marker exits 130 after one attempt | Case 3a-3 `exact-marker` |
+| Nonzero Claude with the same words as prose still retries 4× | Case 3a-3 `prose-only` |
+| Codex has no text fallback (exact marker + nonzero still retries 4×) | Case 3a-4 |
+| Child status 130 is non-retriable with a source-specific message | Case 3a-1 and case 3a of the pre-existing suite |
+| Current-attempt log isolation with a larger stale `ERROR_LOG` | Case 3a-5, asserting on the extracted DIAGNOSTIC block, not the failure summary |
+| Decision-order unit behavior, whitespace/case tolerance, offset windows, missing files | Test 7 (25 assertions) |
+
+Reproduction and evidence:
+
+```bash
+bash tests/test_diagnostic_retry.sh            # 41 passed, 0 failed
+bash tests/test_phase8_runtime_validation.sh   # PASS
+bash -n start tests/test_diagnostic_retry.sh tests/test_phase8_runtime_validation.sh
+```
+
+Full gate: all four CLI help smokes exit 0; eight of the nine shell suites pass.
+`tests/test_update_check.sh` fails at the "accepted update confirmation"
+assertion, and it fails **identically at `HEAD` with the runtime stashed** — the
+pre-existing macOS BSD `script` stdin defect already tracked as `ralph-hr2`. It
+is unrelated to this work.
+
+ShellCheck was not installed; per the slice instructions its absence is recorded
+rather than adding a dependency.
+
+Pre-fix falsification (the check that the new tests are meaningful): running the
+new suite against `git show HEAD:start` with assertions made non-fatal produced
+**14 distinct failing assertions**, including
+`interrupt vocabulary in successful Codex stderr is harmless`,
+`successful Codex pass reaches handoff`, `exact Claude marker exits 130`,
+`nonzero Codex failure keeps the four-attempt schedule`, and
+`diagnostics show current attempt stderr despite a larger prior log`. All 14 pass
+after the fix.
+
 ## Vertical Slice 2: Preserve the Contract Through Handoff and Callbacks
 
 ### User-visible capability
@@ -248,18 +325,18 @@ is clean and up to date with `origin/main`.
 
 ## Verification Traceability
 
-| Specification verification | Delivery slice | Primary evidence |
-|---|---:|---|
-| 1. Bare `interrupted` in successful Codex stderr | 1 | Runtime status-0 Codex fixture |
-| 2. Quoted `SIGINT`, `signal 2`, `task interrupted` | 1 | Mixed-vocabulary transcript fixture |
-| 3. Error-log Git diff continues to handoff/loop | 1, 2 | Execute-to-handoff call-count fixture |
-| 4. Ralph-handled SIGINT exits 130 without retry | 2 | Asynchronous process/sentinel fixture |
-| 5. Child status 130 is non-retriable | 1 | Single-attempt runtime fixture |
-| 6. Ordinary nonzero Codex failure still retries | 1 | Retry schedule and diagnostic fixture |
-| 7. Verified Claude interrupt remains non-retriable | 1, 2 | Exact-marker backend fixtures |
-| 8. Incidental Claude vocabulary is harmless | 1, 2 | Prose transcript fixtures |
-| 9. Current-attempt log isolation | 1 | Preloaded/truncated and appended-log fixtures |
-| 10. Existing suites remain green | 1, 2 | Full project quality gate at each boundary |
+| Specification verification | Delivery slice | Primary evidence | Status |
+|---|---:|---|---|
+| 1. Bare `interrupted` in successful Codex stderr | 1 | Runtime case 3a-2 | DONE |
+| 2. Quoted `SIGINT`, `signal 2`, `task interrupted` | 1 | Runtime case 3a-2 | DONE |
+| 3. Error-log Git diff continues to handoff/loop | 1, 2 | Runtime case 3a-2 (execute → handoff → next pass call log) | DONE for main pass; handoff-stderr variant open in Slice 2 |
+| 4. Ralph-handled SIGINT exits 130 without retry | 2 | Asynchronous process/sentinel fixture | OPEN |
+| 5. Child status 130 is non-retriable | 1 | Runtime case 3a-1 (single attempt) | DONE |
+| 6. Ordinary nonzero Codex failure still retries | 1 | Runtime case 3a-4 (4 attempts + final summary) | DONE |
+| 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; `test_diagnostic_retry.sh` Test 7 | DONE for main pass |
+| 8. Incidental Claude vocabulary is harmless | 1, 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only` | DONE for main pass |
+| 9. Current-attempt log isolation | 1 | Runtime case 3a-5 (stale larger log); Test 7 offset assertions | DONE |
+| 10. Existing suites remain green | 1, 2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at Slice 1 boundary |
 
 ## Completion State
 

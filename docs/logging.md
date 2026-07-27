@@ -13,7 +13,31 @@ Ralph records error output consistently and logs full output in unattended mode.
 **Unattended Behavior**
 - In unattended mode, Ralph writes a pass header to `EXECUTION_LOG` and appends agent output.
 - `ERROR_LOG` is overwritten per pass.  It's worth noting that codex outputs all of it's reasoning on stderr whenever it's in a non-interactive mode.  Claude has no similar capability.  
-- If the new error log output contains interrupt markers (case-insensitive "task interrupted", "interrupted", "sigint", "signal 2"), Ralph exits cleanly. This is a workaround for CLI signal handling quirks in non-interactive mode.
+
+**Logs Are Diagnostic Data, Not Control Signals**
+
+Because Codex mirrors its full transcript (commands, output, Git diffs, source,
+quoted log files) onto stderr, log text cannot be trusted as process control.
+Ralph classifies each unattended invocation from the child's exit status first:
+a status-0 pass is successful regardless of anything in `ERROR_LOG` or
+`EXECUTION_LOG`. Codex has no textual interrupt fallback at all; Claude keeps one
+narrow compatibility case — an already-failed Claude invocation whose current
+output contains a line that is exactly `task interrupted`. See
+[interrupts.md](interrupts.md) for the full decision order.
+
+**Log Windows**
+
+Inspection and diagnostics cover only the current attempt, and the window start
+matches the redirection mode:
+
+| Log | Redirection | Window start |
+|---|---|---|
+| `ERROR_LOG` | truncating (`2>`) | byte 0 |
+| `EXECUTION_LOG` | appending (`>>`) | byte offset captured before the attempt |
+
+This keeps a large log from a prior pass from hiding the current attempt's stderr
+in a diagnostic block, and keeps stale content from being read as current
+evidence.
 
 **Retry with Diagnostics (Unattended Only)**
 
@@ -48,7 +72,8 @@ After all retries are exhausted, Ralph writes a final summary and exits 1:
 
 Retry rules:
 - Exit code 130 (SIGINT) is never retried.
-- Interrupt patterns in error/output logs are never retried.
+- A verified Claude interrupt marker is never retried.
+- Interrupt vocabulary appearing anywhere else in the logs has no effect on retries.
 - Interactive mode is unaffected — it still exits immediately on non-zero.
 - Backoff values are hardcoded (not configurable).
 

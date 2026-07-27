@@ -17,9 +17,47 @@ In short: exiting the AI agent (whether via Ctrl+C, `/exit`, or any other means)
 
 ### Non-Interactive (Unattended) Mode
 
-- Ralph wraps the agent with a SIGINT trap that kills the process immediately.
-- If the error log output includes "task interrupted" or other interrupt markers (case-insensitive "interrupted", "sigint", "signal 2"), Ralph exits cleanly.
-- Exit code 130 (SIGINT) from the agent causes Ralph to exit its loop.
+Ralph wraps the agent with a SIGINT trap that forwards the signal to the agent's
+process group and then exits 130.
+
+#### What counts as an interrupt
+
+Ralph classifies each unattended agent invocation from **process outcomes first**.
+The decision order is fixed:
+
+| Order | Evidence | Result |
+|---|---|---|
+| 1 | Ralph's own SIGINT trap fires | Exit 130 immediately |
+| 2 | Child exits with status 130 | Exit 130, reported as `child process exit status 130 (SIGINT)` |
+| 3 | Child exits with status 0 | Success — continue to handoff and the next pass |
+| 4 | **Claude only**, nonzero non-130 status, and this invocation's output contains a line that is exactly `task interrupted` | Exit 130, reported as `verified Claude interrupt message` |
+| 5 | Any other nonzero status | Ordinary failure — diagnostics and the retry policy apply |
+
+A real interrupt is never retried. Ralph prints the authoritative source to
+stderr and appends the same conclusion to `EXECUTION_LOG`.
+
+#### Backend differences
+
+- **Codex** has no textual interrupt fallback. In non-interactive mode Codex
+  mirrors its whole reasoning transcript — commands, command output, Git diffs,
+  source code, quoted log files — onto stderr. A status-0 Codex pass therefore
+  stays successful no matter what that transcript says, including
+  `previously interrupted`, `SIGINT`, `signal 2`, `task interrupted`, or a Git
+  diff of `.ralph/logs/ERROR_LOG.md` containing all of them.
+- **Claude** keeps a narrow compatibility fallback for CLI signal-handling
+  quirks: the exact whole line `task interrupted` (case-insensitive, surrounding
+  whitespace allowed). The bare word `interrupted`, the strings `sigint` or
+  `signal 2`, prose mentioning an interrupt, and a diff line such as
+  `+task interrupted` are all insufficient on their own.
+
+Log files are diagnostic data, not a process-control channel. Text can only ever
+add an interrupt verdict to a Claude result that has *already* failed; it can
+never override a successful exit for either backend.
+
+Inspection is limited to the current invocation. `ERROR_LOG` is truncated per
+attempt, so its window starts at byte 0; `EXECUTION_LOG` is appended, so its
+window starts at the byte offset captured before the invocation. Stale content
+from an earlier pass cannot classify or contaminate the current one.
 
 ---
 

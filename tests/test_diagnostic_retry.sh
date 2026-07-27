@@ -457,6 +457,94 @@ success_diags="$(grep -c "^diag:" "$RETRY_LOG")"
 [[ "$success_attempts" == "3" ]] && pass "3 attempts before success" || { echo "FAIL: expected 3 attempts, got $success_attempts"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
 [[ "$success_diags" == "2" ]] && pass "2 diagnostics (for failed attempts)" || { echo "FAIL: expected 2 diagnostics, got $success_diags"; TESTS_FAILED=$((TESTS_FAILED + 1)); }
 
+# --- Test 7: classify_agent_outcome decision order (extracted from start) ---
+echo "Test 7: classify_agent_outcome decision order"
+
+# Extract the real classification helpers out of start so this suite exercises
+# shipped code instead of a copy that can drift.
+CLASSIFY_LIB="$TMP_DIR/classify.sh"
+awk '
+  /^claude_interrupt_marker_present\(\) \{$/ { capture = 1 }
+  /^classify_agent_outcome\(\) \{$/ { capture = 1 }
+  capture { print }
+  /^\}$/ { capture = 0 }
+' "$START_SCRIPT" > "$CLASSIFY_LIB"
+
+for required in claude_interrupt_marker_present classify_agent_outcome; do
+  if ! grep -q "^$required() {" "$CLASSIFY_LIB"; then
+    echo "FAIL: could not extract $required from start" >&2
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+  fi
+done
+
+# shellcheck source=/dev/null
+source "$CLASSIFY_LIB"
+
+CLASSIFY_ERR="$TMP_DIR/classify_err.log"
+CLASSIFY_OUT="$TMP_DIR/classify_out.log"
+
+assert_outcome() {
+  local expected="$1"
+  local label="$2"
+  shift 2
+  local actual
+  actual="$(classify_agent_outcome "$@")"
+  if [[ "$actual" == "$expected" ]]; then
+    pass "$label"
+  else
+    echo "FAIL: $label (expected $expected, got $actual)" >&2
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+  fi
+}
+
+# Status 130 is authoritative for both backends, whatever the logs say.
+printf 'nothing notable\n' > "$CLASSIFY_ERR"
+: > "$CLASSIFY_OUT"
+USE_CODEX=1 assert_outcome "interrupt-status" "Codex status 130 -> interrupt-status" 130 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+USE_CODEX=0 assert_outcome "interrupt-status" "Claude status 130 -> interrupt-status" 130 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+
+# Status 0 is success even when the exact marker is present in the transcript.
+printf 'task interrupted\n' > "$CLASSIFY_ERR"
+USE_CODEX=1 assert_outcome "success" "Codex status 0 with exact marker -> success" 0 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+USE_CODEX=0 assert_outcome "success" "Claude status 0 with exact marker -> success" 0 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+
+# Codex has no textual fallback; the same content is an ordinary failure.
+USE_CODEX=1 assert_outcome "failure" "Codex nonzero with exact marker -> failure" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+
+# Claude's fallback is limited to the exact whole line, whitespace tolerant.
+USE_CODEX=0 assert_outcome "interrupt-marker" "Claude nonzero with exact marker -> interrupt-marker" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+printf '   Task Interrupted   \n' > "$CLASSIFY_ERR"
+USE_CODEX=0 assert_outcome "interrupt-marker" "Claude marker is case- and whitespace-tolerant" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+
+# Prose, quoted data, and diffs containing the vocabulary are not markers.
+for prose in \
+  'the turn was previously interrupted' \
+  'matched against "task interrupted" in the fixture' \
+  '+task interrupted' \
+  'sigint' \
+  'signal 2' \
+  'interrupted'; do
+  printf '%s\n' "$prose" > "$CLASSIFY_ERR"
+  USE_CODEX=0 assert_outcome "failure" "Claude prose is not a marker: $prose" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+done
+
+# An append-relative offset hides prior content from the current window.
+{
+  printf 'task interrupted\n'
+  printf 'prior handoff output\n'
+} > "$CLASSIFY_OUT"
+CLASSIFY_OUT_OFFSET="$(wc -c < "$CLASSIFY_OUT" | tr -d '[:space:]')"
+printf 'ordinary failure text\n' > "$CLASSIFY_ERR"
+printf 'current invocation output\n' >> "$CLASSIFY_OUT"
+USE_CODEX=0 assert_outcome "failure" "Claude offset excludes prior log content" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" "$CLASSIFY_OUT_OFFSET"
+
+# The same marker inside the current window is still honored.
+printf 'task interrupted\n' >> "$CLASSIFY_OUT"
+USE_CODEX=0 assert_outcome "interrupt-marker" "Claude offset includes current invocation content" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" "$CLASSIFY_OUT_OFFSET"
+
+# Missing log files must not crash classification.
+USE_CODEX=0 assert_outcome "failure" "Claude missing logs -> failure" 7 "$TMP_DIR/no-such-error.log" 0 "$TMP_DIR/no-such-output.log" 0
+
 # --- Summary ---
 echo ""
 echo "Results: $TESTS_PASSED passed, $TESTS_FAILED failed"

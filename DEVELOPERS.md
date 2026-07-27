@@ -25,7 +25,7 @@ This guide is for contributors working on Ralph itself.
 - Run `bash ralph/tests/test_init_v2.sh` to validate deterministic V2 `ralph init` behavior.
 - Run `bash ralph/tests/test_upgrade_v2.sh` to validate deterministic V2 `ralph upgrade` migration behavior and safety constraints.
 - Run `bash ralph/tests/test_install_v2.sh` to validate V2 global install behavior and idempotency.
-- Run `bash ralph/tests/test_diagnostic_retry.sh` to validate unattended mode diagnostic capture and retry-with-backoff behavior.
-- Run `bash ralph/tests/test_update_check.sh` to validate cached startup update checks, guarded prompts, and fast-forward-only restart behavior.
+- Run `bash ralph/tests/test_diagnostic_retry.sh` to validate unattended mode diagnostic capture, retry-with-backoff behavior, and the `classify_agent_outcome` decision order (this suite extracts the real classification helpers out of `start` with `awk`, so renaming them there will fail the extraction check on purpose).
+- Run `bash ralph/tests/test_update_check.sh` to validate cached startup update checks, guarded prompts, and fast-forward-only restart behavior. Known issue: the "accepted update confirmation" assertion fails on macOS because the BSD `script` fallback does not forward piped stdin to the child's TTY read (tracked in beads as `ralph-hr2`).
 - If you have the CLIs installed, run a smoke test with `ralph` in a sandbox project.
 - Optional: run `shellcheck ralph/ralph ralph/start ralph/init ralph/upgrade ralph/install` if you have ShellCheck installed.
