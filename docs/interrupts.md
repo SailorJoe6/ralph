@@ -59,6 +59,56 @@ attempt, so its window starts at byte 0; `EXECUTION_LOG` is appended, so its
 window starts at the byte offset captured before the invocation. Stale content
 from an earlier pass cannot classify or contaminate the current one.
 
+#### The handoff boundary uses the same contract
+
+Handoff is not a special case. Every handoff invocation — Codex or Claude, host
+or container, interactive or unattended — is classified by the same table above:
+
+| Handoff outcome | Result |
+|---|---|
+| Status 130 | Exit 130, reported as `handoff child process exit status 130 (SIGINT)` |
+| Status 0 | Success — continue to the callback and the next pass |
+| **Claude only**, nonzero, exact `task interrupted` line in this invocation's output | Exit 130, reported as `verified Claude interrupt message during handoff` |
+| Any other nonzero status | Warning plus a failure summary; the Ralph loop continues |
+
+An ordinary handoff failure stays **non-fatal**: Ralph warns, prints the
+`handoff` failure summary, runs the callback, and starts the next pass. Only an
+authoritative interrupt ends the run.
+
+Codex has no textual fallback here either. A status-0 Codex handoff whose stderr
+quotes `SIGINT`, `signal 2`, or `task interrupted` — including a Git diff of
+`.ralph/logs/ERROR_LOG.md` — continues normally.
+
+Handoff stderr windows follow the same redirection rule as main passes: the
+unattended handoff truncates `ERROR_LOG`, so its window starts at byte 0, while
+the interactive Codex handoff tees onto the appended `ERROR_LOG` and uses a
+captured pre-invocation offset.
+
+#### What an interrupt skips
+
+An interrupt exits before any remaining work at the boundary where it happened:
+
+| Interrupted during | Handoff runs? | Callback runs? | Next pass? |
+|---|---|---|---|
+| Main pass (trap or status 130) | No | No | No |
+| Handoff (trap or status 130) | Stops immediately | No | No |
+
+Because the unattended handoff redirects stderr into `ERROR_LOG`, Ralph writes
+interrupt conclusions and failure summaries through a saved copy of the original
+console stderr so they stay visible to the operator.
+
+#### Signal forwarding and process groups
+
+Ralph runs each unattended agent in its **own process group** so a forwarded
+interrupt reaches the agent and its children without hitting Ralph. Where
+`setsid` is unavailable — macOS, for example — Ralph enables bash job control to
+get the same isolation. If the agent still shares Ralph's group, Ralph signals
+only the agent process rather than the shared group, so forwarding can never
+kill Ralph before it reports the outcome.
+
+On receiving SIGINT, Ralph escalates INT → TERM → KILL, stopping as soon as the
+agent exits, then exits 130 itself.
+
 ---
 
 **Next:** [prompts-and-plans.md](prompts-and-plans.md) - Prompt files, templates, planning docs, and blocked plans.

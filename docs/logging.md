@@ -32,12 +32,29 @@ matches the redirection mode:
 
 | Log | Redirection | Window start |
 |---|---|---|
-| `ERROR_LOG` | truncating (`2>`) | byte 0 |
+| `ERROR_LOG` (main pass) | truncating (`2>`) | byte 0 |
+| `ERROR_LOG` (unattended handoff) | truncating (`2>`) | byte 0 |
+| `ERROR_LOG` (interactive Codex handoff) | appending (`tee -a`) | byte offset captured before the invocation |
 | `EXECUTION_LOG` | appending (`>>`) | byte offset captured before the attempt |
 
 This keeps a large log from a prior pass from hiding the current attempt's stderr
 in a diagnostic block, and keeps stale content from being read as current
 evidence.
+
+**Handoff Logging**
+
+The unattended handoff appends stdout to `EXECUTION_LOG` and truncates
+`ERROR_LOG`, exactly like a main pass, and is classified by the same status-first
+rules. Because that block redirects stderr into `ERROR_LOG`, Ralph writes
+operator-facing output — interrupt conclusions and failure summaries — through a
+saved copy of the console stderr it started with, so they remain visible on the
+terminal instead of disappearing into the log.
+
+An ordinary handoff failure logs a `handoff` failure summary to both the console
+and `EXECUTION_LOG` and is non-fatal: the callback runs and the loop continues.
+An interrupt at the handoff boundary appends its conclusion to `EXECUTION_LOG`
+and exits 130 before the callback or the next pass. See
+[interrupts.md](interrupts.md).
 
 **Retry with Diagnostics (Unattended Only)**
 

@@ -8,6 +8,11 @@ source "$SCRIPT_DIR/lib/config.sh"
 PROJECT_ROOT="$(ralph_resolve_project_root)"
 ralph_load_config "$PROJECT_ROOT"
 
+# Duplicate the console stderr Ralph started with onto fd 9. Unattended handoff
+# redirects fd 2 into ERROR_LOG, so interrupt conclusions must be written
+# through this saved descriptor to stay visible to the operator.
+exec 9>&2
+
 # UNATTENDED must be CLI-only, ignore env variables
 UNATTENDED=0
 
@@ -28,8 +33,18 @@ PASS=0
 RESUME_PENDING=0
 LEGACY_PROMPT_LAYOUT_WARNED=0
 
+# Always reaches the operator's console, even inside blocks that redirect fd 2
+# into ERROR_LOG (unattended main passes and unattended handoff).
+ralph_console_error() {
+  printf '%s\n' "$1" >&9 2>/dev/null || printf '%s\n' "$1" >&2
+}
+
 handle_ctrl_c() {
-  echo "Ralph interrupted by Ctrl+C (SIGINT)." >&2
+  ralph_console_error "Ralph interrupted by Ctrl+C (SIGINT). Exiting with status 130."
+  if [[ -n "${EXECUTION_LOG:-}" && -f "${EXECUTION_LOG:-}" ]]; then
+    printf '\n--- Ralph interrupted by Ctrl+C (SIGINT). Exiting with status 130. ---\n' \
+      >> "$EXECUTION_LOG" 2>/dev/null || true
+  fi
   exit 130
 }
 
@@ -418,28 +433,69 @@ set_permission_flags() {
   fi
 }
 
+# Forward a Ralph-received SIGINT to the running agent and wait for it to go
+# away, escalating only as long as it is still alive. Escalation must never
+# outlive the agent: Ralph has to survive long enough to report the interrupt.
+ralph_forward_interrupt() {
+  local child_pid="$1"
+  local signal_target="$2"
+  local sig
+  for sig in INT TERM KILL; do
+    kill -"$sig" -- "$signal_target" 2>/dev/null || true
+    local waited
+    for waited in 1 2 3 4 5 6 7 8 9 10; do
+      if ! kill -0 "$child_pid" 2>/dev/null; then
+        return 0
+      fi
+      sleep 0.1
+    done
+  done
+  return 0
+}
+
 run_noninteractive_cmd() {
   local pid
   local target_pid
   local previous_trap
   previous_trap=$(trap -p INT)
 
+  local ralph_pgid
+  ralph_pgid=$(ps -o pgid= $$ 2>/dev/null | tr -d ' ')
+
   if command -v setsid >/dev/null 2>&1; then
     setsid "$@" &
     pid=$!
     target_pid="-$pid"
   else
+    # No setsid (always the case on macOS). A plain background child would
+    # share Ralph's process group, so signaling that group would signal Ralph
+    # itself. Job control puts the child in its own group instead.
+    local job_control_was_off=0
+    if [[ "$-" != *m* ]]; then
+      job_control_was_off=1
+      set -m
+    fi
     "$@" &
     pid=$!
+    if [[ $job_control_was_off -eq 1 ]]; then
+      set +m
+    fi
     target_pid="$pid"
     local pgid
     pgid=$(ps -o pgid= "$pid" 2>/dev/null | tr -d ' ')
-    if [[ -n "$pgid" ]]; then
+    # Only ever signal a group that is genuinely the child's own. If the child
+    # still shares Ralph's group, fall back to signaling just the child so a
+    # forwarded interrupt can never kill Ralph before it reports the outcome.
+    if [[ -n "$pgid" && "$pgid" != "$ralph_pgid" ]]; then
       target_pid="-$pgid"
     fi
   fi
 
-  trap 'kill -INT -- "$target_pid" 2>/dev/null; sleep 1; kill -TERM -- "$target_pid" 2>/dev/null; sleep 1; kill -KILL -- "$target_pid" 2>/dev/null; exit 130' INT
+  # A SIGINT delivered to Ralph while the agent runs is authoritative on its
+  # own: forward it to the agent, then exit 130 immediately so no handoff,
+  # callback, or next pass can run. Escalation stops as soon as the agent is
+  # gone so Ralph always reaches exit_for_interrupt.
+  trap 'ralph_forward_interrupt "$pid" "$target_pid"; exit_for_interrupt "Ralph SIGINT handling (signal forwarded to the agent process group)"' INT
   wait "$pid"
   local status=$?
 
@@ -621,7 +677,7 @@ print_failure_summary() {
     printf '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n'
   } > "$temp_summary"
 
-  cat "$temp_summary" >&2
+  cat "$temp_summary" >&9 2>/dev/null || cat "$temp_summary" >&2
   if [[ -n "$execution_log" ]]; then
     cat "$temp_summary" >> "$execution_log" 2>/dev/null || true
   fi
@@ -632,11 +688,44 @@ exit_for_interrupt() {
   local source="$1"
   local message="Ralph interrupted by ${source}. Exiting with status 130."
 
-  echo "$message" >&2
+  ralph_console_error "$message"
   if [[ -n "${EXECUTION_LOG:-}" ]]; then
     printf '\n--- %s ---\n' "$message" >> "$EXECUTION_LOG" 2>/dev/null || true
   fi
   exit 130
+}
+
+# Apply the main-pass outcome policy to one handoff invocation.
+#
+# Handoff uses the same status-first, backend-aware classification as a main
+# pass. An interrupt exits 130 immediately, before any remaining handoff work,
+# the callback, or the next pass. Every other failure stays visible and
+# non-fatal so the Ralph loop continues.
+finish_handoff() {
+  local status="$1"
+  local error_log="$2"
+  local error_offset="$3"
+  local execution_log="$4"
+  local output_offset="$5"
+
+  local outcome
+  outcome="$(classify_agent_outcome "$status" "$error_log" "$error_offset" "$execution_log" "$output_offset")"
+
+  case "$outcome" in
+    interrupt-status)
+      exit_for_interrupt "handoff child process exit status 130 (SIGINT)"
+      ;;
+    interrupt-marker)
+      exit_for_interrupt "verified Claude interrupt message during handoff"
+      ;;
+    success)
+      return 0
+      ;;
+  esac
+
+  ralph_console_error "Warning: Handoff failed with status $status; continuing Ralph loop."
+  print_failure_summary "$status" "$error_log" "$execution_log" "handoff"
+  return 0
 }
 
 run_codex() {
@@ -908,30 +997,39 @@ while :; do
         fi
 
         if [[ $UNATTENDED -eq 1 ]]; then
+          # The block below truncates ERROR_LOG, so the handoff's stderr window
+          # starts at byte 0. EXECUTION_LOG is appended, so its window starts at
+          # the size captured before the handoff runs.
+          handoff_error_offset=0
+          handoff_output_offset=0
+          if [[ -f "$EXECUTION_LOG" ]]; then
+            handoff_output_offset=$(wc -c < "$EXECUTION_LOG")
+          fi
+          handoff_status=0
+          codex_session_id=""
+          if [[ $USE_CODEX -eq 1 && -f "$ERROR_LOG" ]]; then
+            codex_session_id="$(
+              awk -F 'session id:' '/session id:/ {id=$2} END {gsub(/^[[:space:]]+|[[:space:]]+$/,"",id); print id}' "$ERROR_LOG"
+            )"
+          fi
           {
             echo ""
             echo "----------------"
             echo "Running handoff..."
             if [[ $USE_CODEX -eq 1 ]]; then
-              codex_session_id=""
-              if [[ -f "$ERROR_LOG" ]]; then
-                codex_session_id="$(
-                  awk -F 'session id:' '/session id:/ {id=$2} END {gsub(/^[[:space:]]+|[[:space:]]+$/,"",id); print id}' "$ERROR_LOG"
-                )"
-              fi
               handoff_codex_flags=("${PERM_CODEX_FLAGS[@]}")
               if [[ -n "$CONTAINER_NAME" ]]; then
                 set_container_exec_flags "$handoff_require_tty"
                 if [[ -n "$codex_session_id" ]]; then
-                  container_exec codex "${handoff_codex_flags[@]}" exec resume "$codex_session_id" "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                  container_exec codex "${handoff_codex_flags[@]}" exec resume "$codex_session_id" "$handoff_text"
                 else
-                  container_exec codex "${handoff_codex_flags[@]}" exec resume --last "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                  container_exec codex "${handoff_codex_flags[@]}" exec resume --last "$handoff_text"
                 fi
               else
                 if [[ -n "$codex_session_id" ]]; then
-                  codex "${handoff_codex_flags[@]}" exec resume "$codex_session_id" "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                  codex "${handoff_codex_flags[@]}" exec resume "$codex_session_id" "$handoff_text"
                 else
-                  codex "${handoff_codex_flags[@]}" exec resume --last "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                  codex "${handoff_codex_flags[@]}" exec resume --last "$handoff_text"
                 fi
               fi
             else
@@ -942,12 +1040,15 @@ while :; do
               fi
               if [[ -n "$CONTAINER_NAME" ]]; then
                 set_container_exec_flags "$handoff_require_tty"
-                container_exec claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                container_exec claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text"
               else
-                claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" || echo "Warning: Handoff failed (non-fatal)"
+                claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text"
               fi
             fi
+            handoff_status=$?
           } >> "$EXECUTION_LOG" 2> "$ERROR_LOG"
+
+          finish_handoff "$handoff_status" "$ERROR_LOG" "$handoff_error_offset" "$EXECUTION_LOG" "$handoff_output_offset"
         else
           echo "Running handoff..."
           if [[ $USE_CODEX -eq 1 ]]; then
@@ -979,31 +1080,32 @@ while :; do
             fi
             handoff_status=$?
             stty sane 2>/dev/null  # Reset terminal in case codex left it in bad state
-            echo "DEBUG: codex exited with status $handoff_status" >&2
-            if [[ -f "$ERROR_LOG" ]]; then
-              if tail -c "+$((error_offset + 1))" "$ERROR_LOG" | grep -q "task interrupted"; then
-                exit_for_interrupt "handoff output"
-              fi
-            fi
-            if [[ $handoff_status -ne 0 ]]; then
-              if [[ $handoff_status -eq 130 ]]; then
-                exit_for_interrupt "handoff child process SIGINT"
-              fi
-              echo "Warning: Handoff failed with status $handoff_status; continuing Ralph loop." >&2
-              print_failure_summary "$handoff_status" "$ERROR_LOG" "$EXECUTION_LOG" "handoff"
-            fi
+            # Interactive handoff tees stderr onto the appended ERROR_LOG, so
+            # this invocation's window starts at the captured offset. Codex has
+            # no text fallback, so the window is only used for diagnostics here.
+            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" 0
           else
             handoff_claude_flags=("${PERM_CLAUDE_FLAGS[@]}")
             handoff_claude_teammate_flags=()
             if [[ -n "$TEAMMATE_MODE" ]]; then
               handoff_claude_teammate_flags=(--teammate-mode "$TEAMMATE_MODE")
             fi
+            handoff_status=0
+            # Interactive Claude handoff writes stderr to the terminal, so no
+            # new bytes land in ERROR_LOG. Start the window at the current size
+            # so stale main-pass content cannot classify this invocation.
+            error_offset=0
+            if [[ -f "$ERROR_LOG" ]]; then
+              error_offset=$(wc -c < "$ERROR_LOG")
+            fi
             if [[ -n "$CONTAINER_NAME" ]]; then
               set_container_exec_flags "$handoff_require_tty"
-              container_exec claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1 || echo "Warning: Handoff failed (non-fatal)"
+              container_exec claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1
             else
-              claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1 || echo "Warning: Handoff failed (non-fatal)"
+              claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1
             fi
+            handoff_status=$?
+            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" 0
           fi
         fi
       fi

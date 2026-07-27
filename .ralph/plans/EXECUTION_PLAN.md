@@ -24,8 +24,12 @@ tracker.
   status-first and backend-aware; Codex has no text fallback; the Claude
   fallback is an exact whole-line marker; main-pass log windows match their
   redirection mode. Evidence is recorded under "Slice 1 results" below.
-- **Slice 2: NOT STARTED.** The standalone Codex handoff text scan at
-  `start:953` still exists and is the remaining specification gap.
+- **Slice 2: COMPLETE.** The standalone Codex handoff text scan is gone; every
+  handoff invocation is classified by `finish_handoff` → `classify_agent_outcome`.
+  Building the real-SIGINT test exposed a genuine runtime defect (`ralph-daa`):
+  on hosts without `setsid` the interrupt forward targeted Ralph's *own* process
+  group. Both are fixed and covered. Evidence is under "Slice 2 results" below.
+  All ten specification verification requirements are now automated and passing.
 
 ## Current-State Audit
 
@@ -323,20 +327,122 @@ after all acceptance criteria pass. Commit the handoff/runtime tests and final
 docs as one working slice, execute the closeout sequence, and verify the branch
 is clean and up to date with `origin/main`.
 
+### Slice 2 results (delivered)
+
+Implemented in `start`:
+
+- `finish_handoff` applies `classify_agent_outcome` to every handoff invocation
+  (Codex/Claude × host/container × interactive/unattended). The standalone
+  `grep -q "task interrupted"` scan in the interactive Codex handoff is deleted.
+  Interrupts report `handoff child process exit status 130 (SIGINT)` or
+  `verified Claude interrupt message during handoff`; every other nonzero status
+  keeps its warning, `handoff` failure summary, callback, and next pass.
+- The unattended handoff now captures a real status. Previously each branch ended
+  in `|| echo "Warning: Handoff failed (non-fatal)"`, which swallowed the status
+  so no classification was possible.
+- Operator-facing output is written through fd 9, a saved duplicate of the
+  console stderr Ralph started with. Without it, interrupt conclusions and
+  failure summaries raised inside the unattended handoff block would be captured
+  into `ERROR_LOG` instead of reaching the terminal.
+- `handle_ctrl_c` now appends its conclusion to `EXECUTION_LOG` and names the
+  exit status, matching `exit_for_interrupt`.
+- The `run_noninteractive_cmd` INT trap calls `exit_for_interrupt`, so a
+  Ralph-received SIGINT is reported with its authoritative source instead of
+  exiting 130 silently.
+
+**Defect found while writing the test (`ralph-daa`), not anticipated by the plan.**
+`run_noninteractive_cmd` resolved its signal target with
+`ps -o pgid=` whenever `setsid` was unavailable — which is *always* the case on
+macOS. A plain background child shares Ralph's process group, so the resolved
+target `-$pgid` was **Ralph's own group**: the trap's `kill -INT/-TERM/-KILL`
+signaled Ralph itself, SIGKILLing it before `exit_for_interrupt` could run.
+Measured behavior before the fix: exit **137**, no console message, no
+`EXECUTION_LOG` conclusion — a direct violation of specification requirement 5.
+Fixes: launch under bash job control so the agent leads its own process group;
+never signal a group that still equals Ralph's own (fall back to the child pid);
+and escalate INT → TERM → KILL via `ralph_forward_interrupt`, stopping as soon as
+the agent exits so Ralph always survives to report.
+
+Tests added (`tests/test_phase8_runtime_validation.sh` cases 3a-6 … 3a-11):
+
+| Requirement | Coverage |
+|---|---|
+| Status-0 Codex handoff stderr full of interrupt vocabulary does not terminate Ralph | Case 3a-6 (also asserts callback + next execute pass) |
+| Main-pass status 130 creates neither handoff nor callback sentinel | Case 3a-7 |
+| Status 130 during unattended handoff exits before callback and next pass | Case 3a-8 (console + `EXECUTION_LOG`) |
+| Claude's exact marker applies at handoff; Codex has no fallback there | Case 3a-9 (both backends) |
+| Ordinary handoff failure keeps warning, summary, non-fatal continuation, callback | Case 3a-10 |
+| A real SIGINT is forwarded, exits 130, names its source, skips handoff/callback | Case 3a-11 |
+
+The test harness needed two fixes of its own, both real constraints worth
+recording:
+
+1. A background child of a **non-interactive** shell inherits `SIGINT = SIG_IGN`,
+   and `trap ... INT` **cannot override an inherited SIG_IGN**. The first draft
+   of case 3a-11 launched Ralph with `( ... ) &`, so `kill -INT` was a silent
+   no-op and the suite hung indefinitely (observed: 8+ minutes, 20 callback
+   runs). The case now uses `set -m` around the launch.
+2. The case is time-bounded by a watchdog: if Ralph ignores the signal it fails
+   with "Ralph ignored a real SIGINT and had to be killed after 20s" instead of
+   hanging.
+
+Reproduction and evidence:
+
+```bash
+bash tests/test_phase8_runtime_validation.sh   # PASS
+bash -n start tests/test_phase8_runtime_validation.sh
+```
+
+Full gate at the Slice 2 boundary — all four CLI help smokes exit 0; eight of the
+nine shell suites pass:
+
+| Suite | Result |
+|---|---|
+| `test_cli_dispatch.sh` | PASS |
+| `test_config_precedence.sh` | PASS |
+| `test_runtime_root_enforcement.sh` | PASS |
+| `test_phase8_runtime_validation.sh` | PASS |
+| `test_init_v2.sh` | PASS |
+| `test_upgrade_v2.sh` | PASS |
+| `test_install_v2.sh` | PASS |
+| `test_diagnostic_retry.sh` | PASS |
+| `test_update_check.sh` | FAIL — pre-existing `ralph-hr2` |
+
+`test_update_check.sh` fails at "accepted update confirmation" and fails
+**identically at `HEAD` with the runtime stashed** (verified via `git stash`),
+confirming the pre-existing macOS BSD `script` stdin defect is unrelated.
+ShellCheck was not installed; its absence is recorded rather than adding a
+dependency.
+
+Pre-fix falsification: the new cases were run against a `git worktree` at
+`b0f5833` (pre-Slice-2) with assertions made non-fatal, producing **17 distinct
+failing assertions**, including `a real SIGINT exits Ralph with 130`,
+`a real SIGINT is forwarded to the agent process group`,
+`handoff status 130 exits 130`, `handoff interrupt must not run the callback`,
+`exact Claude marker during handoff exits 130`,
+`ordinary handoff failure prints its summary`, and
+`unattended Codex handoff resumes the recorded session id`. All 17 pass after the
+fix.
+
+Documentation: `docs/interrupts.md` gains the handoff-boundary decision table,
+the what-an-interrupt-skips matrix, and a signal-forwarding/process-group
+section. `docs/logging.md` gains per-branch handoff log windows and a handoff
+logging section covering the saved-console-stderr rule.
+
 ## Verification Traceability
 
 | Specification verification | Delivery slice | Primary evidence | Status |
 |---|---:|---|---|
 | 1. Bare `interrupted` in successful Codex stderr | 1 | Runtime case 3a-2 | DONE |
 | 2. Quoted `SIGINT`, `signal 2`, `task interrupted` | 1 | Runtime case 3a-2 | DONE |
-| 3. Error-log Git diff continues to handoff/loop | 1, 2 | Runtime case 3a-2 (execute → handoff → next pass call log) | DONE for main pass; handoff-stderr variant open in Slice 2 |
-| 4. Ralph-handled SIGINT exits 130 without retry | 2 | Asynchronous process/sentinel fixture | OPEN |
-| 5. Child status 130 is non-retriable | 1 | Runtime case 3a-1 (single attempt) | DONE |
+| 3. Error-log Git diff continues to handoff/loop | 1, 2 | Runtime case 3a-2 (execute → handoff → next pass call log); case 3a-6 (handoff-stderr variant) | DONE |
+| 4. Ralph-handled SIGINT exits 130 without retry | 2 | Runtime case 3a-11 (watchdog-bounded process/sentinel fixture) | DONE |
+| 5. Child status 130 is non-retriable | 1 | Runtime case 3a-1 (single attempt); case 3a-7 (no sentinels) | DONE |
 | 6. Ordinary nonzero Codex failure still retries | 1 | Runtime case 3a-4 (4 attempts + final summary) | DONE |
-| 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; `test_diagnostic_retry.sh` Test 7 | DONE for main pass |
-| 8. Incidental Claude vocabulary is harmless | 1, 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only` | DONE for main pass |
+| 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; case 3a-9 (handoff); `test_diagnostic_retry.sh` Test 7 | DONE |
+| 8. Incidental Claude vocabulary is harmless | 1, 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only`; case 3a-10 (handoff prose) | DONE |
 | 9. Current-attempt log isolation | 1 | Runtime case 3a-5 (stale larger log); Test 7 offset assertions | DONE |
-| 10. Existing suites remain green | 1, 2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at Slice 1 boundary |
+| 10. Existing suites remain green | 1, 2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at Slice 2 boundary |
 
 ## Completion State
 

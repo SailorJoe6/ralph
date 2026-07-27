@@ -21,7 +21,7 @@ This guide is for contributors working on Ralph itself.
 - Run `bash ralph/tests/test_cli_dispatch.sh` to validate command dispatch behavior.
 - Run `bash ralph/tests/test_config_precedence.sh` to validate config precedence and project-path resolution.
 - Run `bash ralph/tests/test_runtime_root_enforcement.sh` to validate V2 runtime `.ralph` root enforcement diagnostics.
-- Run `bash ralph/tests/test_phase8_runtime_validation.sh` to validate runtime behaviors covered by Phase 8 (missing prompt guidance, unattended logging, freestyle normalization, resume-first-pass semantics, and container workdir defaults/overrides).
+- Run `bash ralph/tests/test_phase8_runtime_validation.sh` to validate runtime behaviors covered by Phase 8 (missing prompt guidance, unattended logging, freestyle normalization, resume-first-pass semantics, and container workdir defaults/overrides) plus interrupt classification at the main-pass and handoff boundaries. This suite takes a few minutes: several cases exercise the four-attempt retry schedule, and one delivers a real SIGINT to a live Ralph process. That SIGINT case launches Ralph under `set -m` on purpose — a background child of a non-interactive shell inherits `SIGINT` as *ignored*, and `trap ... INT` cannot override an inherited `SIG_IGN`, so without job control the signal is silently discarded. It is watchdog-bounded, so a swallowed signal fails with a diagnosis instead of hanging.
 - Run `bash ralph/tests/test_init_v2.sh` to validate deterministic V2 `ralph init` behavior.
 - Run `bash ralph/tests/test_upgrade_v2.sh` to validate deterministic V2 `ralph upgrade` migration behavior and safety constraints.
 - Run `bash ralph/tests/test_install_v2.sh` to validate V2 global install behavior and idempotency.
