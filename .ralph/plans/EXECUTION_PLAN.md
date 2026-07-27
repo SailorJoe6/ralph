@@ -20,7 +20,7 @@ tracker.
 
 ## Status
 
-- **Slice 1: COMPLETE** (commit `a05b53a`). Main-pass classification is
+- **Slice 1: COMPLETE** (commit `bdfe670`). Main-pass classification is
   status-first and backend-aware; Codex has no text fallback; the Claude
   fallback is an exact whole-line marker; main-pass log windows match their
   redirection mode. Evidence is recorded under "Slice 1 results" below.
