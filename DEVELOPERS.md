@@ -26,6 +26,13 @@ This guide is for contributors working on Ralph itself.
 - Run `bash tests/test_config_precedence.sh` to validate config precedence and project-path resolution.
 - Run `bash tests/test_runtime_root_enforcement.sh` to validate V2 runtime `.ralph` root enforcement diagnostics.
 - Run `bash tests/test_phase8_runtime_validation.sh` to validate runtime behaviors covered by Phase 8 (missing prompt guidance, unattended logging, freestyle normalization, resume-first-pass semantics, and container workdir defaults/overrides) plus interrupt classification at the main-pass and handoff boundaries. This suite takes a few minutes: several cases exercise the four-attempt retry schedule, and three deliver a real SIGINT to a live Ralph process (one during a main pass, one per backend during unattended handoff). Those SIGINT cases launch Ralph under `set -m` on purpose — a background child of a non-interactive shell inherits `SIGINT` as *ignored*, and `trap ... INT` cannot override an inherited `SIG_IGN`, so without job control the signal is silently discarded. Each is watchdog-bounded, so a swallowed signal fails with a diagnosis instead of hanging. The handoff SIGINT cases assert on *promptness* (how many ticks the agent logged before Ralph exited), not just exit status: a deferred trap still exits 130 eventually, so status alone cannot tell a fixed runtime from a broken one.
+- Prove a new assertion can fail before trusting it. Add the test, then run it
+  against the pre-fix runtime — `git worktree add /tmp/prefix HEAD --detach` — and
+  confirm it goes red. Three rounds of interrupt-classification defects lived
+  inside green fixtures that asserted the behavior they found rather than the
+  behavior specified; each was caught only by mutation. Corollary: when a defect's
+  symptom is "eventually correct", assert on the mechanism (timing, sentinels, log
+  windows), because exit status passes either way.
 - Coverage gap to know about: no suite exercises interrupt forwarding with a **real** container runtime. Ralph's signal forwarding cannot cross a container PID namespace, so an interrupted containerized agent is orphaned and keeps running (`ralph-rop`). A fake `docker` shim cannot surface this; reproducing it needs a live container.
 - Run `bash tests/test_init_v2.sh` to validate deterministic V2 `ralph init` behavior.
 - Run `bash tests/test_upgrade_v2.sh` to validate deterministic V2 `ralph upgrade` migration behavior and safety constraints.

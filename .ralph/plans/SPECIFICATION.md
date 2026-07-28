@@ -223,6 +223,11 @@ Update the interrupt and logging documentation to explain:
   `supports_reasoning_summaries`.
 - Changing unattended retry counts or backoff timings.
 - Redesigning Ralph's complete logging system.
+- Stopping an agent that runs **inside a container**. The interrupt requirements
+  constrain Ralph's own behavior — stop, exit 130, report the source, skip
+  handoff and callbacks. Signals do not cross a container PID namespace, so an
+  interrupted containerized agent is orphaned and keeps working; that is a
+  separate hazard, tracked as `ralph-rop`.
 - Parsing historical Codex rollout JSONL as a normal runtime dependency.
 - Modifying or rewriting the historical Robotics execution and error logs.
 

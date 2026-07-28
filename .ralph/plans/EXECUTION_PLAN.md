@@ -736,12 +736,20 @@ Full gate after the fix: four CLI help smokes exit 0; eight of nine suites pass.
 **identically with `start` and the test file stashed** — pre-existing
 `ralph-hr2`. ShellCheck is still not installed; recorded rather than added.
 
-Reproduction scaffolds for this audit (recipes, not committed artifacts):
-`/tmp/aud_l6v/probe/sweep.sh` (container classification sweep),
-`/tmp/aud_l6v/sig/probe_contrast.sh` (main vs handoff SIGINT),
-`/tmp/aud_l6v/sig/probe_group.sh` (pid vs group targeting),
-`/tmp/aud_l6v/ctr/setup_ctr.sh` + `orphan_check.sh` (real container orphaning).
-The durable versions of the first two are runtime cases 3a-6…3a-13.
+The durable artifacts of this audit are runtime cases 3a-6…3a-13. The probe
+scaffolds themselves lived under `/tmp/aud_l6v/` and are **not** recoverable; the
+only one worth rebuilding is the real-container orphan check, whose recipe is
+written out in full in `ralph-rop`. Three traps that cost time and are worth
+knowing before rebuilding any of them:
+
+- The fake agent must detect a handoff invocation by scanning **all** arguments
+  for `resume` / `--continue`. Permission flags precede the subcommand, so a
+  positional check (`$2 == resume`) never fires and the probe silently measures
+  nothing.
+- A container fake must select which phase is slow from a file the host writes,
+  or both phases behave identically and the measurement is meaningless.
+- Write probes as `.sh` files and run them with `bash`. The default shell here is
+  zsh, where inline `set -m` fails outright.
 
 ### Why two audits in a row found shipped violations
 
@@ -826,17 +834,13 @@ Unrelated to this cycle — do not treat as unfinished work: `ralph-699`,
 pre-existing `test_update_check.sh` failure this cycle's gate deliberately
 tolerated.
 
-### Open question, not yet resolved
+### Open question, carried out of this cycle
 
-Whether `docs/interrupts.md` describes the interactive Ctrl+C model correctly.
-The shipped text says a terminal Ctrl+C exits Ralph 130 regardless of the agent's
-status, because Ralph is in the signalled foreground process group — that is the
-measurement recorded under "Slice 2 follow-up results". A later reviewer argued
-the model is backwards. Note that an intermediate rewrite during Slice 2 also
-claimed the opposite and was itself wrong, so neither position should be adopted
-without a fresh measurement. Resolve this by measuring, not by reasoning, and
-only in a session that can give it a full cycle; a drive-by doc edit here has
-already been wrong once.
+Whether `docs/interrupts.md` describes the interactive Ctrl+C model correctly is
+unresolved and does **not** block the archive. It is tracked by **`ralph-7fi`**,
+which carries the three competing positions, the two that were already wrong, and
+the pty-based method needed to settle it. The measurement this cycle produced is
+under "Slice 2 follow-up results" above.
 
 ## Constraints a Future Change Must Not Break
 
