@@ -196,6 +196,14 @@ Automated regression coverage must prove at least the following:
 10. The existing CLI, runtime validation, diagnostic retry, init, upgrade, and
     install test suites continue to pass.
 
+Each requirement above must be proven in the branch it is claimed for, not
+inferred from a sibling branch. The relevant branches are backend
+(Codex/Claude) × mode (interactive/unattended) × boundary (main pass/handoff) ×
+host (native/container). Coverage in one cell is not evidence about another:
+every requirement-4 defect found in this cycle was already "covered" in a
+different mode. Where a cell is left unproven, that must be stated as an accepted
+gap rather than left implicit.
+
 ## Documentation Requirements
 
 Update the interrupt and logging documentation to explain:

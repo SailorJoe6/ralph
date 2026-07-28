@@ -34,12 +34,14 @@ tracker.
   the two *interactive* handoff call sites, which passed a hardcoded
   `EXECUTION_LOG` offset of 0. Fixed and covered by runtime case 3a-12. Evidence
   is under "Slice 2 follow-up results" below.
-- **Second follow-up: COMPLETE** (`ralph-by0`, `ralph-4i0`). The pre-archive
-  audit this plan demanded found two more shipped violations, both reproduced
-  end-to-end before any code changed. Evidence is under "Second follow-up
-  results" below. Two lower-severity diagnostic defects were also found and
-  filed for a separate cycle (`ralph-5k8`, `ralph-dsr`) — they degrade operator
-  diagnostics but cannot misclassify an outcome.
+- **Second follow-up: COMPLETE** (`ralph-by0`, `ralph-4i0`, commit `27dd7ea`).
+  The pre-archive audit this plan demanded found two more shipped violations,
+  both reproduced end-to-end before any code changed. Evidence is under "Second
+  follow-up results" below. Two lower-severity diagnostic defects were also
+  found and filed for a separate cycle (`ralph-5k8`, `ralph-dsr`) — they degrade
+  operator diagnostics but cannot misclassify an outcome.
+- **Cycle not yet archivable.** `ralph-aud` (archive) blocks on `ralph-l6v`, a
+  third audit covering the branches no round has proven. See "Next Action".
 
 ## Current-State Audit
 
@@ -630,7 +632,9 @@ prefer adversarial repro against the shipped runtime over re-reading this plan.
 
 ## Completion State
 
-**This milestone is COMPLETE.** Every exit condition is met:
+**Every known exit condition is met. That is not the same as complete** — the
+identical table was true before `ralph-5fg`, and before `ralph-by0` and
+`ralph-4i0`. Completion is gated on the `ralph-l6v` audit, not on this table.
 
 | Condition | State |
 |---|---|
@@ -638,74 +642,56 @@ prefer adversarial repro against the shipped runtime over re-reading this plan.
 | Follow-up defects fixed and pushed | `ralph-5fg` (follow-up 1); `ralph-by0` + `ralph-4i0` (follow-up 2) |
 | Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa`, `ralph-5fg`, `ralph-by0`, `ralph-4i0` |
 | Working tree clean and up to date | `git status --short --branch` → `## main...origin/main` |
-| Every traceability row automated and passing | All 10 rows DONE |
+| Every traceability row automated and passing | All 10 rows DONE — see the branch caveat below |
 | Out-of-scope defects filed, not silently dropped | `ralph-5k8`, `ralph-dsr` (diagnostic quality; cannot misclassify an outcome) |
+| Branch coverage proven, not inferred | **NOT ESTABLISHED** — `ralph-l6v` |
 
-Specification requirements 1-6 and verification requirements 1-10 are all
-implemented, documented, and covered by automated tests. The runtime behavior
-now lives in `docs/interrupts.md` and `docs/logging.md`, so the specification has
-been fully converted into project documentation.
+Specification requirements 1-6 and verification requirements 1-10 are
+implemented, documented in `docs/interrupts.md` and `docs/logging.md`, and
+covered by automated tests — but every row above is proven in *some* branch, not
+in every branch the specification now names. Native host and both modes are
+covered at both boundaries; the container branch has no classification coverage
+at any boundary, and real-SIGINT coverage exists only for the main pass. Those
+are the cells `ralph-l6v` exists to close.
 
-## Next Action: Archive This Cycle
+## Next Action: Audit, Then Archive
 
-No implementation work remains for this specification. The only step left is the
-archive move, tracked by `ralph-aud`.
-
-**Read this first if you are the next session.** This section has now claimed "no
+**Do not archive on the strength of this document.** This section has claimed "no
 implementation work remains" **twice** and been wrong both times. Round one missed
 `ralph-5fg` (requirement 4 at the interactive handoff sites). Round two — the
-audit that round one's warning demanded — found `ralph-by0` and `ralph-4i0`, both
-reproduced end-to-end against the shipped runtime. The warning worked; the plan's
-own completion claims did not.
+audit that round one's warning demanded — found `ralph-by0` (P0) and `ralph-4i0`
+(P1), both reproduced end-to-end against the shipped runtime. The warning worked;
+this document's completion claims did not.
 
-So: do **not** archive on the strength of this document. Re-verify against
-`SPECIFICATION.md`, and specifically try to *break* the runtime rather than
-confirm it. What has actually caught defects, in order of yield:
+So the next action is a third audit, tracked by **`ralph-l6v`**, which now blocks
+`ralph-aud`. That bead carries the method, the two known-unproven branches, and
+the evidence bar; read it rather than re-deriving them here. The one thing worth
+repeating, because it is the lesson and not a task: **prefer adversarial repro
+against the shipped runtime over re-reading this plan.**
 
-1. Writing a fake agent that emits adversarial transcript content (diffs of the
-   logs, quoted markers, rival session ids, indented text) and running the real
-   `start` end-to-end. All three rounds' defects surfaced this way.
-2. Asking whether a fixture *asserts* the current behavior rather than the
-   specified behavior. `ralph-by0` lived inside two green fixtures and one green
-   unit assertion for two slices.
-3. Enumerating a requirement across every branch — backend × interactive/
-   unattended × main/handoff × host/container — and asking which cells are
-   assumed rather than proven.
+If `ralph-l6v` reports clean, `ralph-aud` holds the archive steps.
 
-Known-unproven cells, if you want the highest-yield next audit: no classification
-coverage exists for the **container** invocation branch at any boundary, and no
-real-SIGINT coverage exists at the handoff boundary (case 3a-11 is main-pass
-only). Neither is a known defect — they are gaps where a defect could hide.
+Related but deliberately **not** blocking the archive: `ralph-5k8` and
+`ralph-dsr`. Both degrade operator diagnostics without being able to misclassify
+an outcome or change a retry decision, so they survive the archive as standalone
+bugs. Each carries its measured repro and a fix direction.
 
-If that audit is clean, do the archive move:
+Unrelated to this cycle — do not treat as unfinished work: `ralph-699`,
+`ralph-hr2`, `ralph-605`, `ralph-azu`, `ralph-fiq`. `ralph-hr2` is the
+pre-existing `test_update_check.sh` failure this cycle's gate deliberately
+tolerated.
 
-1. Create `.ralph/plans/archive/reliable-interrupt-classification/`.
-2. Move `SPECIFICATION.md`, `EXECUTION_PLAN.md` (this file), and
-   `.ralph/logs/EXECUTION_LOG.md` into it — matching the three-file layout of
-   the existing `unattended-diagnostic-retry/` entry.
-3. Add this row to the `.ralph/plans/archive/README.md` table:
-   `| [Reliable interrupt classification for Codex and Claude](reliable-interrupt-classification/) | 2026-07-27 |`
-4. Commit and push.
+### Open question, not yet resolved
 
-Do **not** treat the remaining open beads (`ralph-699`, `ralph-hr2`, `ralph-605`,
-`ralph-azu`, `ralph-fiq`) as part of this cycle; none are related to this
-specification. `ralph-hr2` is the pre-existing `test_update_check.sh` failure
-that this cycle's quality gate deliberately tolerated.
-
-`ralph-5k8` and `ralph-dsr` **are** related but deliberately out of scope: both
-degrade operator diagnostics without being able to misclassify an outcome, so
-they do not block the archive. Each is filed with a measured repro:
-
-- `ralph-5k8`: `capture_diagnostic` appends the error dump into the same
-  `EXECUTION_LOG` window it then reads, so "Last 20 lines of output from this
-  pass" prints the stderr transcript instead of the pass output. Measured with a
-  Codex agent emitting 2 stdout and 40 stderr lines: the block showed
-  `CODEX-TRANSCRIPT-STDERR line 23-40` and no stdout at all.
-- `ralph-dsr`: `print_failure_summary` ignores offsets and tails the whole
-  `ERROR_LOG`, so an interactive handoff failure shows stale main-pass stderr.
-  Measured: handoff failed with status 9 printing `HANDOFF-REAL-ERROR: …`; the
-  summary printed `MAIN-PASS-STDERR-NOISE` and the real error appeared zero
-  times in the console output.
+Whether `docs/interrupts.md` describes the interactive Ctrl+C model correctly.
+The shipped text says a terminal Ctrl+C exits Ralph 130 regardless of the agent's
+status, because Ralph is in the signalled foreground process group — that is the
+measurement recorded under "Slice 2 follow-up results". A later reviewer argued
+the model is backwards. Note that an intermediate rewrite during Slice 2 also
+claimed the opposite and was itself wrong, so neither position should be adopted
+without a fresh measurement. Resolve this by measuring, not by reasoning, and
+only in a session that can give it a full cycle; a drive-by doc edit here has
+already been wrong once.
 
 ## Constraints a Future Change Must Not Break
 
