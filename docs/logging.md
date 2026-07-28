@@ -71,6 +71,10 @@ An interrupt at the handoff boundary appends its conclusion to `EXECUTION_LOG`
 and exits 130 before the callback or the next pass. See
 [interrupts.md](interrupts.md).
 
+The unattended handoff agent is launched through the same process-group launcher
+as a main pass, so a Ralph-received SIGINT during handoff is forwarded and its
+conclusion is logged promptly rather than after the agent finishes on its own.
+
 **Retry with Diagnostics (Unattended Only)**
 
 When the agent exits with a non-zero status in unattended mode, Ralph captures a structured diagnostic block to `EXECUTION_LOG` and retries the failed pass up to 3 times (4 total attempts) with exponential backoff:

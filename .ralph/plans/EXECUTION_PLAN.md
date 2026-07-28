@@ -40,8 +40,15 @@ tracker.
   follow-up results" below. Two lower-severity diagnostic defects were also
   found and filed for a separate cycle (`ralph-5k8`, `ralph-dsr`) — they degrade
   operator diagnostics but cannot misclassify an outcome.
-- **Cycle not yet archivable.** `ralph-aud` (archive) blocks on `ralph-l6v`, a
-  third audit covering the branches no round has proven. See "Next Action".
+- **Third audit: COMPLETE** (`ralph-l6v`). It found one more shipped defect
+  (`ralph-5w6`, P1: a real SIGINT during unattended handoff was never forwarded)
+  and one out-of-scope operational hazard (`ralph-rop`: container agents survive
+  an interrupt). The defect is fixed and covered by runtime case 3a-13; the
+  hazard is documented as an accepted gap. Evidence and the full branch ×
+  requirement matrix are under "Third audit results" below.
+- **Cycle archivable now.** `ralph-l6v` and `ralph-5w6` are closed with evidence,
+  so `ralph-aud` — which holds the archive steps — is ready. `ralph-rop`,
+  `ralph-5k8`, and `ralph-dsr` survive the archive as standalone bugs.
 
 ## Current-State Audit
 
@@ -606,14 +613,154 @@ Documentation: `docs/interrupts.md` and `docs/logging.md` now state the column-0
 anchoring for both the Claude marker and the Codex session id, and explain *why*
 indentation is rejected.
 
+### Third audit results (`ralph-l6v`, delivered)
+
+Method: build fake agents and run the real `start` end-to-end against the two
+known-unproven cells. The container cell used a **real** `alpine` docker
+container, not the fake `docker` shim the existing suite uses — that distinction
+is what produced `ralph-rop`.
+
+**Defect A (`ralph-5w6`, P1): a real SIGINT during unattended handoff was never
+forwarded.** The unattended handoff invoked the agent *directly*, unlike the main
+pass and the interactive Codex handoff, which both go through
+`run_noninteractive_cmd`. Bash defers a trap handler until the running foreground
+child returns, so the signal was unactionable: it never reached the agent, Ralph's
+exit waited out the agent's full remaining runtime, and Ralph printed the generic
+`handle_ctrl_c` message instead of naming the source. This violates Slice 2
+implementation requirement 3 ("exit before any remaining handoff, callback, or
+next-pass action") — Ralph waited *for* the remaining handoff work.
+
+Measured before the fix, identical stimulus (`kill -INT <ralph-pid>`), fake agent
+traps INT and exits at once but otherwise runs 100 × 0.1s ticks:
+
+| SIGINT during | exit | Ralph exit latency | forwarded | agent ticks |
+|---|---|---|---|---|
+| main pass | 130 | 0s | YES | 4 |
+| unattended handoff | 130 | **12s** | **NO** | **100** |
+
+After the fix the handoff row reads `130 / 1s / YES / 4` — the main-pass numbers.
+
+*Why no user had hit it:* a terminal Ctrl+C signals the whole foreground process
+group, so the agent gets it directly. Measured at the handoff boundary:
+signalling the **group** gave `latency=0s, forwarded=YES, ticks=3`; signalling
+Ralph's **pid** gave `latency=12s, forwarded=NO, ticks=100`. The gap appears only
+when SIGINT reaches Ralph's pid alone — `kill -INT <pid>`, a supervisor or init
+signalling the main pid, or Ralph running as a background job.
+
+Fix: route every unattended handoff invocation through `run_noninteractive_cmd`.
+The container branch expands the docker command explicitly because
+`run_noninteractive_cmd` may exec through `setsid`, which cannot invoke the
+`container_exec` shell function. The interactive Claude handoff is deliberately
+**not** changed: it needs the agent in Ralph's foreground group for TTY access,
+and a terminal Ctrl+C reaches it directly there.
+
+Tests added — runtime case 3a-13, both backends:
+
+| Requirement | Coverage |
+|---|---|
+| A real handoff SIGINT is forwarded to the handoff agent | 3a-13 `forward_sentinel`, Codex and Claude |
+| It exits 130 naming Ralph's own handler, not the generic Ctrl+C message | 3a-13 console + `EXECUTION_LOG` assertions |
+| It runs neither remaining handoff work nor the callback | 3a-13 callback sentinel |
+| It exits *promptly* rather than after the agent finishes | 3a-13 tick-count bound (< 40 of 100) |
+| The fixture is load-bearing | 3a-13 asserts the agent was mid-run when signalled (`ticks_at_signal >= 1`) |
+
+The promptness assertion exists because exit status cannot falsify this defect:
+a deferred trap still exits 130, just late. Verified by soft-failing the
+forwarding and message assertions against the pre-fix runtime — the tick bound
+alone still caught it, reporting `ticks when signalled: 4, ticks when Ralph
+exited: 100`.
+
+Reproduction and falsification:
+
+```bash
+bash tests/test_phase8_runtime_validation.sh   # PASS
+bash -n start tests/test_phase8_runtime_validation.sh
+git worktree add /tmp/prefix_5w6 HEAD --detach  # pre-fix runtime
+```
+
+| Mutation | Result |
+|---|---|
+| Case 3a-13 against the pre-fix `start` | FAILS: forwarding sentinel missing |
+| Same, forwarding + message assertions soft-failed | FAILS on the tick bound (100 of 100) |
+
+**Defect B (`ralph-rop`, P2, accepted gap): container agents survive an
+interrupt.** Signal forwarding cannot cross a container PID namespace —
+`docker exec` does not propagate signals, and the agent is in a different
+namespace. Measured with a real container, 2/2 runs identical: Ralph exits 130
+promptly and correctly (source named, no handoff, no callback), but the
+in-container agent was still alive and had advanced from 5 to 24 ticks two
+seconds *after* Ralph exited.
+
+Recorded as an **accepted gap**, not a blocker: specification requirement 5
+constrains Ralph's own behavior (stop, exit 130, report, skip handoff/callbacks)
+and Ralph satisfies every clause. Stopping an agent inside a container is not a
+stated requirement. It is filed rather than dropped because it is a real hazard —
+an unsupervised agent can keep committing and pushing — and is documented in
+`docs/interrupts.md` and `DEVELOPERS.md`.
+
+**Branch × requirement matrix** (backend × mode × boundary × host). `—` means the
+cell does not exist. Cells marked *audit* were proven by this round's probes; the
+container/interactive column is the residual gap.
+
+| Cell | Classification (reqs 1-3, 5-9) | Real SIGINT (req 4) |
+|---|---|---|
+| Codex / unattended / main / native | PROVEN 3a-1,2,4,5 | PROVEN 3a-11 |
+| Codex / unattended / handoff / native | PROVEN 3a-6,9,10 | PROVEN 3a-13 |
+| Claude / unattended / main / native | PROVEN 3a-3 | PROVEN by shared launcher; 3a-13 covers Claude at handoff |
+| Claude / unattended / handoff / native | PROVEN 3a-9 | PROVEN 3a-13 |
+| Codex / interactive / main / native | PROVEN 3a-12 (status-only path) | PROVEN 3a-11 path shared |
+| Codex / interactive / handoff / native | PROVEN 3a-12 | PROVEN 3a-12 positive control |
+| Claude / interactive / main / native | PROVEN 3a-12 | Ralph's own trap; measured in Slice 2 follow-up |
+| Claude / interactive / handoff / native | PROVEN 3a-12 | By design in Ralph's foreground group — documented |
+| Codex / unattended / main / container | PROVEN — audit sweep | GAP `ralph-rop` |
+| Codex / unattended / handoff / container | PROVEN — audit sweep | GAP `ralph-rop` |
+| Claude / unattended / main / container | PROVEN — audit sweep | GAP `ralph-rop` |
+| Claude / unattended / handoff / container | PROVEN — audit sweep | GAP `ralph-rop` |
+| Any / interactive / any / container | ASSUMED — accepted gap (needs a TTY; not automatable in this suite) | GAP `ralph-rop` |
+
+The container classification cells were proven by an eight-case adversarial sweep
+(a fake `docker` that execs the real command, plus a fake agent emitting a
+self-referential `ERROR_LOG` diff with four rival session ids and full interrupt
+vocabulary). Every cell behaved identically to its native counterpart: the
+adversarial success transcript resumed `real-container-session`, status 130 at
+both boundaries exited 130 with the source named and no callback, the exact
+Claude marker fired only for Claude, and Codex had no text fallback. The sweep
+was re-run after the `ralph-5w6` fix with identical results.
+
+Two accepted gaps, both stated rather than left implicit: `ralph-rop`
+(interrupts cannot cross into a container) and the container/interactive row
+(that path requires a real TTY, which the harness cannot supply).
+
+Full gate after the fix: four CLI help smokes exit 0; eight of nine suites pass.
+`test_update_check.sh` fails at "accepted update confirmation" and fails
+**identically with `start` and the test file stashed** — pre-existing
+`ralph-hr2`. ShellCheck is still not installed; recorded rather than added.
+
+Reproduction scaffolds for this audit (recipes, not committed artifacts):
+`/tmp/aud_l6v/probe/sweep.sh` (container classification sweep),
+`/tmp/aud_l6v/sig/probe_contrast.sh` (main vs handoff SIGINT),
+`/tmp/aud_l6v/sig/probe_group.sh` (pid vs group targeting),
+`/tmp/aud_l6v/ctr/setup_ctr.sh` + `orphan_check.sh` (real container orphaning).
+The durable versions of the first two are runtime cases 3a-6…3a-13.
+
 ### Why two audits in a row found shipped violations
 
-Both misses share one shape: **a requirement was proven in one mode and assumed
-in the others.** `ralph-5fg` hid behind handoff coverage that was
+All three misses share one shape: **a requirement was proven in one branch and
+assumed in the others.** `ralph-5fg` hid behind handoff coverage that was
 `--unattended`-only. `ralph-by0` and `ralph-4i0` hid behind fixtures that
-asserted the buggy behavior was correct. A green suite is evidence about the
-fixtures, not about the specification. Before declaring this cycle done again,
-prefer adversarial repro against the shipped runtime over re-reading this plan.
+asserted the buggy behavior was correct. `ralph-5w6` hid behind main-pass SIGINT
+coverage, in the one handoff branch that did not share the main pass's launcher.
+A green suite is evidence about the fixtures, not about the specification.
+
+The third audit adds two transferable lessons:
+
+- **Assert on the mechanism, not just the outcome.** `ralph-5w6` still exits 130.
+  Every status assertion passes against the broken runtime; only a *promptness*
+  measurement (tick counts) falsifies it. When a defect's symptom is "eventually
+  correct", exit status is not a test.
+- **A fake that stands in for a boundary cannot test the boundary.** The fake
+  `docker` shim made the container path look native, so it could never surface
+  `ralph-rop`. The PID-namespace question needed a real container.
 
 ## Verification Traceability
 
@@ -622,54 +769,52 @@ prefer adversarial repro against the shipped runtime over re-reading this plan.
 | 1. Bare `interrupted` in successful Codex stderr | 1 | Runtime case 3a-2 | DONE |
 | 2. Quoted `SIGINT`, `signal 2`, `task interrupted` | 1 | Runtime case 3a-2 | DONE |
 | 3. Error-log Git diff continues to handoff/loop | 1, 2 | Runtime case 3a-2 (execute → handoff → next pass call log); case 3a-6 (handoff-stderr variant) | DONE |
-| 4. Ralph-handled SIGINT exits 130 without retry | 2 | Runtime case 3a-11 (watchdog-bounded process/sentinel fixture) | DONE |
+| 4. Ralph-handled SIGINT exits 130 without retry | 2, follow-up 3 | Runtime case 3a-11 (watchdog-bounded process/sentinel fixture, main pass); case 3a-13 (unattended handoff, both backends, asserts forwarding *and* promptness) | DONE |
 | 5. Child status 130 is non-retriable | 1 | Runtime case 3a-1 (single attempt); case 3a-7 (no sentinels) | DONE |
 | 6. Ordinary nonzero Codex failure still retries | 1 | Runtime case 3a-4 (4 attempts + final summary) | DONE |
 | 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; case 3a-9 (handoff); `test_diagnostic_retry.sh` Test 7 | DONE |
 | 8. Incidental Claude vocabulary is harmless | 1, 2, follow-up 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only` / `diff-context`; case 3a-9 `handoff-diff-context`; case 3a-10 (handoff prose); Test 7 indented rows | DONE |
 | 9. Current-attempt log isolation | 1, follow-ups 1-2 | Runtime case 3a-5 (stale larger log); Test 7 offset assertions; case 3a-12 (interactive handoff windows); case 3a-6 + Test 8 (session id cannot be read from quoted log text) | DONE |
-| 10. Existing suites remain green | 1, 2, follow-ups 1-2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`, verified identical with changes stashed) | DONE at the second follow-up boundary |
+| 10. Existing suites remain green | 1, 2, follow-ups 1-3 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`, verified identical with changes stashed) | DONE at the third audit boundary |
 
 ## Completion State
 
-**Every known exit condition is met. That is not the same as complete** — the
-identical table was true before `ralph-5fg`, and before `ralph-by0` and
-`ralph-4i0`. Completion is gated on the `ralph-l6v` audit, not on this table.
+**Every known exit condition is met, and this time the branch matrix backs it.**
+The identical table was true before `ralph-5fg`, and before `ralph-by0` and
+`ralph-4i0` — but each of those rounds asserted coverage it had not measured. The
+third audit measured every cell and states its two remaining gaps explicitly.
 
 | Condition | State |
 |---|---|
 | Both slice commits on `origin/main` | Slice 1 `bdfe670`, Slice 2 `4a4764f` |
-| Follow-up defects fixed and pushed | `ralph-5fg` (follow-up 1); `ralph-by0` + `ralph-4i0` (follow-up 2) |
-| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa`, `ralph-5fg`, `ralph-by0`, `ralph-4i0` |
+| Follow-up defects fixed and pushed | `ralph-5fg` (follow-up 1); `ralph-by0` + `ralph-4i0` (follow-up 2); `ralph-5w6` (third audit) |
+| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa`, `ralph-5fg`, `ralph-by0`, `ralph-4i0`, `ralph-5w6` |
 | Working tree clean and up to date | `git status --short --branch` → `## main...origin/main` |
-| Every traceability row automated and passing | All 10 rows DONE — see the branch caveat below |
-| Out-of-scope defects filed, not silently dropped | `ralph-5k8`, `ralph-dsr` (diagnostic quality; cannot misclassify an outcome) |
-| Branch coverage proven, not inferred | **NOT ESTABLISHED** — `ralph-l6v` |
+| Every traceability row automated and passing | All 10 rows DONE |
+| Out-of-scope defects filed, not silently dropped | `ralph-5k8`, `ralph-dsr` (diagnostic quality; cannot misclassify an outcome); `ralph-rop` (containerized agent orphaned by an interrupt) |
+| Branch coverage proven, not inferred | **ESTABLISHED** — 13-row matrix under "Third audit results", with two accepted gaps: `ralph-rop` (agent survival inside a real container) and container/interactive classification (needs a real TTY) |
 
 Specification requirements 1-6 and verification requirements 1-10 are
 implemented, documented in `docs/interrupts.md` and `docs/logging.md`, and
-covered by automated tests — but every row above is proven in *some* branch, not
-in every branch the specification now names. Native host and both modes are
-covered at both boundaries; the container branch has no classification coverage
-at any boundary, and real-SIGINT coverage exists only for the main pass. Those
-are the cells `ralph-l6v` exists to close.
+covered by automated tests. Every branch the specification names — backend ×
+mode × boundary × host — is now either proven by a cited artifact or named as an
+accepted gap. Nothing is left implicit.
 
-## Next Action: Audit, Then Archive
+## Next Action: Archive
 
-**Do not archive on the strength of this document.** This section has claimed "no
-implementation work remains" **twice** and been wrong both times. Round one missed
-`ralph-5fg` (requirement 4 at the interactive handoff sites). Round two — the
-audit that round one's warning demanded — found `ralph-by0` (P0) and `ralph-4i0`
-(P1), both reproduced end-to-end against the shipped runtime. The warning worked;
-this document's completion claims did not.
+**Three audits, three rounds of shipped defects, then a clean matrix.** This
+section claimed "no implementation work remains" twice and was wrong both times:
+round one missed `ralph-5fg` (requirement 4 at the interactive handoff sites);
+round two found `ralph-by0` (P0) and `ralph-4i0` (P1). Round three — `ralph-l6v`
+— found `ralph-5w6` (P1: a real SIGINT during unattended handoff was never
+forwarded) and the out-of-scope `ralph-rop`. `ralph-5w6` is fixed, covered by
+runtime case 3a-13, and falsified against a pre-fix worktree. The difference from
+the earlier rounds is not confidence, it is the matrix: each cell now cites an
+artifact or is declared a gap.
 
-So the next action is a third audit, tracked by **`ralph-l6v`**, which now blocks
-`ralph-aud`. That bead carries the method, the two known-unproven branches, and
-the evidence bar; read it rather than re-deriving them here. The one thing worth
-repeating, because it is the lesson and not a task: **prefer adversarial repro
-against the shipped runtime over re-reading this plan.**
-
-If `ralph-l6v` reports clean, `ralph-aud` holds the archive steps.
+So the next action is **`ralph-aud`** — the archive. It holds the steps. Keep the
+lesson that made the audits work: **prefer adversarial repro against the shipped
+runtime over re-reading this plan.**
 
 Related but deliberately **not** blocking the archive: `ralph-5k8` and
 `ralph-dsr`. Both degrade operator diagnostics without being able to misclassify

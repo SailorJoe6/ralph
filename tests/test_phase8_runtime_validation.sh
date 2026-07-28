@@ -1028,6 +1028,186 @@ assert_eq "$RUN_STATUS" "130" "a genuine status 130 at the interactive handoff s
 assert_contains "$INTERACTIVE_WINDOW_OUTPUT" "Ralph interrupted by handoff child process exit status 130 (SIGINT). Exiting with status 130." "interactive handoff interrupt names its source"
 assert_eq "$(wc -l < "$COUNT_FILE2I" | tr -d '[:space:]')" "2" "interactive handoff interrupt stops before the next pass"
 
+# Case 3a-13: a real SIGINT delivered while the UNATTENDED HANDOFF agent runs is
+# forwarded to that agent and exits Ralph promptly with the authoritative source.
+#
+# Case 3a-11 proves this for a main pass only. The handoff boundary was a
+# separate branch: it invoked the agent directly instead of through
+# run_noninteractive_cmd, and bash defers a trap handler until the running
+# foreground child returns. So the signal was never forwarded, the agent ran to
+# completion, and Ralph's exit waited out its full remaining runtime while
+# printing the generic Ctrl+C message instead of naming the source (ralph-5w6).
+#
+# The agent below would run for 10s. The assertions are therefore about *promptness*
+# as much as exit status: a deferred trap still exits 130 eventually, so a status
+# assertion alone cannot distinguish the fixed runtime from the broken one.
+HOME2S="$TMP_ROOT/home-handoff-sigint"
+PROJECT2S="$TMP_ROOT/project-handoff-sigint"
+FAKE_BIN2S="$TMP_ROOT/fake-bin-handoff-sigint"
+CALLBACK2S="$TMP_ROOT/handoff-sigint-callback.sh"
+mkdir -p "$HOME2S" "$PROJECT2S/.ralph/prompts" "$PROJECT2S/.ralph/plans" "$FAKE_BIN2S"
+cat > "$FAKE_BIN2S/agent" <<'EOF_FAKE_AGENT_HANDOFF_SIGINT'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-agent 0.0.0"
+  exit 0
+fi
+: "${AGENT_PID_FILE:?}"
+: "${FORWARD_SENTINEL:?}"
+: "${TICK_FILE:?}"
+# The handoff invocation is a Codex `exec resume` or a Claude `--continue`.
+handoff_call=0
+for arg in "$@"; do
+  case "$arg" in
+    resume|--continue) handoff_call=1 ;;
+  esac
+done
+
+if [[ $handoff_call -eq 0 ]]; then
+  # Main pass: succeed at once so the run reaches handoff immediately.
+  printf 'session id: handoff-sigint-session\ntask_complete\n' >&2
+  exit 0
+fi
+
+# Handoff: record the forwarded signal, then exit the way an interrupted agent
+# does. Ralph must launch this under job control, or SIGINT arrives inherited as
+# ignored and this trap cannot be installed at all.
+trap 'printf "handoff sigint forwarded\n" >> "$FORWARD_SENTINEL"; exit 130' INT
+printf '%s\n' "$$" > "$AGENT_PID_FILE"
+# 10s of visible work. Each tick is observable, so the tick count measures how
+# much of the handoff kept running after the signal. `sleep &` + `wait` keeps the
+# shell responsive to the trap between ticks.
+for _ in $(seq 1 100); do
+  printf 'tick\n' >> "$TICK_FILE"
+  sleep 0.1 &
+  wait $! 2>/dev/null
+done
+exit 0
+EOF_FAKE_AGENT_HANDOFF_SIGINT
+chmod +x "$FAKE_BIN2S/agent"
+cp "$FAKE_BIN2S/agent" "$FAKE_BIN2S/codex"
+cp "$FAKE_BIN2S/agent" "$FAKE_BIN2S/claude"
+CALLBACK_SENTINEL2S="$TMP_ROOT/handoff-sigint-callback.sentinel"
+cat > "$CALLBACK2S" <<EOF_CALLBACK_HANDOFF_SIGINT
+#!/usr/bin/env bash
+printf 'callback ran\n' >> "$CALLBACK_SENTINEL2S"
+exit 0
+EOF_CALLBACK_HANDOFF_SIGINT
+chmod +x "$CALLBACK2S"
+printf 'HANDOFF_SIGINT_EXECUTE_TEXT\n' > "$PROJECT2S/.ralph/prompts/execute.md"
+printf 'HANDOFF_SIGINT_HANDOFF_TEXT\n' > "$PROJECT2S/.ralph/prompts/handoff.md"
+printf 'spec\n' > "$PROJECT2S/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2S/.ralph/plans/EXECUTION_PLAN.md"
+
+# Deliver a real SIGINT to Ralph's own pid while the handoff agent is running,
+# and assert on how much of the handoff survived it.
+assert_handoff_sigint_forwarded() {
+  local backend_flag="$1"
+  local label="$2"
+  local forward_sentinel="$TMP_ROOT/handoff-sigint-forward.sentinel"
+  local agent_pid_file="$TMP_ROOT/handoff-sigint-agent.pid"
+  local tick_file="$TMP_ROOT/handoff-sigint-ticks.txt"
+  local timeout_flag="$TMP_ROOT/handoff-sigint-timeout.flag"
+  local stderr_file="$TMP_ROOT/handoff-sigint-stderr.txt"
+
+  rm -f "$forward_sentinel" "$agent_pid_file" "$tick_file" "$timeout_flag" \
+    "$CALLBACK_SENTINEL2S" "$PROJECT2S/.ralph/logs/EXECUTION_LOG.md" \
+    "$PROJECT2S/.ralph/logs/ERROR_LOG.md"
+
+  set +e
+  # Job control for the same two reasons as case 3a-11: a background child of a
+  # non-interactive shell inherits SIGINT as ignored (so Ralph's trap would be
+  # uninstallable), and it keeps this test's signal out of the runner's group.
+  set -m
+  (
+    cd "$PROJECT2S"
+    exec env HOME="$HOME2S" PATH="$FAKE_BIN2S:$PATH" \
+      AGENT_PID_FILE="$agent_pid_file" FORWARD_SENTINEL="$forward_sentinel" \
+      TICK_FILE="$tick_file" \
+      "$START_BIN" "$backend_flag" --unattended --callback "$CALLBACK2S"
+  ) >/dev/null 2>"$stderr_file" &
+  local ralph_pid=$!
+  set +m
+
+  # Wait until the handoff agent is genuinely running before signalling.
+  local waited
+  for waited in $(seq 1 200); do
+    if [[ -s "$agent_pid_file" ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  local agent_pid
+  agent_pid="$(cat "$agent_pid_file" 2>/dev/null)"
+  sleep 0.3
+  local ticks_at_signal
+  ticks_at_signal="$(wc -l < "$tick_file" 2>/dev/null | tr -d '[:space:]')"
+  kill -INT "$ralph_pid" 2>/dev/null
+
+  # Hard bound so a swallowed signal fails with a diagnosis instead of hanging.
+  (
+    for waited in $(seq 1 200); do
+      if ! kill -0 "$ralph_pid" 2>/dev/null; then
+        exit 0
+      fi
+      sleep 0.1
+    done
+    printf 'timeout\n' > "$timeout_flag"
+    kill -KILL "$ralph_pid" 2>/dev/null
+  ) &
+  local watchdog=$!
+  wait "$ralph_pid"
+  local status=$?
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  set -e
+
+  if [[ -e "$timeout_flag" ]]; then
+    echo "Assertion failed: $label -- Ralph ignored a real SIGINT during handoff and had to be killed after 20s" >&2
+    exit 1
+  fi
+  # Reap the agent if it somehow outlived Ralph. It has usually already exited,
+  # so this must not be allowed to trip `set -e`.
+  if [[ -n "$agent_pid" ]]; then
+    kill -KILL "$agent_pid" 2>/dev/null || true
+  fi
+
+  local output
+  output="$(cat "$stderr_file")"
+  assert_eq "$status" "130" "$label: a real SIGINT during handoff exits Ralph with 130"
+  assert_exists "$forward_sentinel" "$label: a real SIGINT during handoff is forwarded to the handoff agent"
+  assert_contains "$output" "Ralph interrupted by Ralph SIGINT handling" "$label: a handoff SIGINT names Ralph's own handler as the source"
+  assert_contains "$(cat "$PROJECT2S/.ralph/logs/EXECUTION_LOG.md")" "Ralph interrupted by Ralph SIGINT handling" "$label: a handoff SIGINT is appended to the execution log"
+  if [[ -e "$CALLBACK_SENTINEL2S" ]]; then
+    echo "Assertion failed: $label -- a handoff SIGINT must not run the callback" >&2
+    exit 1
+  fi
+  # Promptness is the load-bearing assertion. The agent would tick 100 times over
+  # 10s; a deferred trap lets it finish all of them and only then exits 130. The
+  # bound is generous (the fixed runtime stops within a handful of ticks) but far
+  # below the ~100 an unforwarded signal produces.
+  local ticks_at_exit
+  ticks_at_exit="$(wc -l < "$tick_file" 2>/dev/null | tr -d '[:space:]')"
+  : "${ticks_at_signal:=0}"
+  : "${ticks_at_exit:=0}"
+  if [[ "$ticks_at_exit" -ge 40 ]]; then
+    echo "Assertion failed: $label -- the handoff agent kept working after the interrupt" >&2
+    echo "  ticks when signalled: $ticks_at_signal" >&2
+    echo "  ticks when Ralph exited: $ticks_at_exit (of 100; expected the agent to stop promptly)" >&2
+    exit 1
+  fi
+  # Guard the fixture: the agent must really have been mid-run when signalled, or
+  # "it stopped promptly" would be true for the wrong reason.
+  if [[ "$ticks_at_signal" -lt 1 ]]; then
+    echo "Assertion failed: $label -- the handoff agent was not yet running when the signal was sent" >&2
+    exit 1
+  fi
+}
+
+assert_handoff_sigint_forwarded --codex "unattended Codex handoff"
+assert_handoff_sigint_forwarded --claude "unattended Claude handoff"
+
 # Case 3b: --unattended outside execute phase stays interactive and suppresses the unattended banner.
 HOME2B="$TMP_ROOT/home-unattended-plan"
 PROJECT2B="$TMP_ROOT/project-unattended-plan"

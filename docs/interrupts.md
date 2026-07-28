@@ -151,6 +151,33 @@ kill Ralph before it reports the outcome.
 On receiving SIGINT, Ralph escalates INT → TERM → KILL, stopping as soon as the
 agent exits, then exits 130 itself.
 
+The **unattended handoff** agent is launched the same way, for the same reason.
+Bash defers a trap handler until the running foreground child returns, so an
+agent invoked directly would make a Ralph-received SIGINT unactionable: the
+signal would never reach the agent, and Ralph's exit would wait out the agent's
+full remaining runtime before reporting. Routing the handoff through the same
+launcher as a main pass means a handoff interrupt is forwarded and reported
+promptly, with its authoritative source named.
+
+The interactive handoffs are deliberately different. The interactive Claude
+handoff runs the agent in Ralph's own foreground process group so it keeps the
+TTY; a terminal Ctrl+C is delivered to that whole group, so the agent receives
+the signal directly and no forwarding is needed.
+
+##### Accepted gap: agents inside a container
+
+Signal forwarding does not cross a container boundary. `docker exec` and
+`podman exec` do not propagate signals to the process they start, and the agent
+lives in a different PID namespace, so Ralph's process-group signal reaches only
+the local exec client.
+
+Ralph itself still behaves correctly under `--container`: it exits 130 promptly,
+names the authoritative source, appends the conclusion to `EXECUTION_LOG.md`, and
+runs neither handoff nor the callback. But the agent **inside** the container is
+orphaned and keeps running — it can continue editing, committing, and pushing
+with nothing supervising it. After interrupting a containerized run, check the
+container for a surviving agent process. Tracked as `ralph-rop`.
+
 ---
 
 **Next:** [prompts-and-plans.md](prompts-and-plans.md) - Prompt files, templates, planning docs, and blocked plans.
