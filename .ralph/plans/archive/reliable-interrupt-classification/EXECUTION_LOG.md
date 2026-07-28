@@ -306,3 +306,20 @@ Two things worth your attention that I did not act on:
 ---
 
 Pass 3 (attempt 1):
+Pushed and clean: `## main...origin/main`, no stashes, `6b281c0..78421aa`.
+
+## Status
+
+The plan was finished, so my one task was the archive (`ralph-aud`) — but I verified that claim before acting on it rather than trusting the plan, because each of the three prior audits in this cycle found a shipped defect after the plan said it was done.
+
+**Evidence gathered**
+
+- **Quality gate** at a clean tree: 4/4 CLI help smokes exit 0; 8 of 9 suites PASS, including `test_phase8_runtime_validation.sh` and `test_diagnostic_retry.sh`. `test_update_check.sh` fails only at `Assertion failed: accepted update confirmation` — the pre-existing macOS `ralph-hr2`. The tree was clean at `6b281c0`, so no local change can be implicated.
+- **All 7 runtime invariants CONFIRMED** in `start`, verified twice independently (once by me, once by a subagent, reaching identical citations): Codex has no text fallback (`start:597`), status precedes text (`start:587-595`), the Claude marker is an exact column-0 whole line (`start:531`), no call site passes a literal 0 `EXECUTION_LOG` offset (all four use `wc -c`), the session id is column-0 anchored (`start:555-566`), every unattended handoff goes through the forwarding launcher (`start:1076-1091`), and forwarding never targets Ralph's own pgid (`start:487-489`).
+- **All 4 documentation requirements COVERED** with citations in `docs/interrupts.md` and `docs/logging.md`, plus the handoff-boundary model and the `ralph-rop` accepted gap.
+
+**Archive landed** at `78421aa`: three files in `.ralph/plans/archive/reliable-interrupt-classification/`, README row dated 2026-07-27. One wrinkle worth noting for next time — `.ralph/logs/` is gitignored, so `EXECUTION_LOG.md` needed `mv` + explicit `git add` rather than `git mv`; I recorded that in the bead. Confirmed the operational payoff: `ralph` now falls through to free-form interactive mode instead of re-entering execute on a finished cycle.
+
+**Beads:** closed `ralph-aud`; closed `ralph-azu` as stale (commit `a5d0ef8` fixed it in April — the suite passes now). Filed four issues, none blocking the archive: `ralph-lm8` (P2 — `.beads/` is gitignored, so a **fresh clone gets zero issues**; the tracker exists only in this working copy), `ralph-ay7` (P3 — `docs/containers.md` never mentions the interrupt orphan gap), `ralph-mt8` (P3 — session-id scan is first-*valid*-match, contradicting its own comment; low risk since column-0 anchoring holds).
+
+Of the 11 remaining open issues, `ralph-lm8` is the one I'd flag for your attention — it's a durability risk to the whole tracker, not a code defect.
