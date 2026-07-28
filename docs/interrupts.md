@@ -4,16 +4,24 @@ The only way to exit Ralph's loop is Ctrl+C. However, because Ralph runs an AI a
 
 ## How It Works
 
-Ralph runs in a loop: launch the agent, wait for it to finish, launch it again. When you press Ctrl+C, the signal goes to the **innermost process first** — the AI agent — not to Ralph.
+Ralph runs in a loop: launch the agent, wait for it to finish, launch it again.
+The agent *reacts* to Ctrl+C first, because it is the process you are looking at
+— but a terminal delivers Ctrl+C to the whole **foreground process group**, which
+includes Ralph. Ralph's own `INT` trap is pending from that same keystroke and
+fires as soon as the agent hands control back.
 
 ### Interactive Mode
 
-1. **First Ctrl+C** — Interrupts the AI agent (Claude or Codex). Both CLIs treat this as "stop the current operation" and return to their input prompt.
-2. **Second Ctrl+C** — Exits the AI agent entirely. The agent process ends and returns control to Ralph.  (Note that this is the default behavior of Codex/Claude.  Nothing changed about this)
-3. **Ralph continues** — Ralph sees the agent exited and moves to the next step in its workflow (e.g., handoff). It does not stop.
-4. **Keep pressing Ctrl+C** — You need to repeat the process to break through each subsequent step. Eventually Ralph's own INT trap fires and it exits cleanly.
+1. **First Ctrl+C** — Interrupts the AI agent (Claude or Codex). Both CLIs treat this as "stop the current operation" and return to their input prompt. (This is the default behavior of Codex/Claude; Ralph does not change it.)
+2. **Ralph stops when the agent returns** — Ralph's trap reports `Ralph interrupted by Ctrl+C (SIGINT). Exiting with status 130.` and exits 130, running neither handoff nor the callback. This happens regardless of the agent's exit status: it holds even when the agent absorbs the signal, finishes its work normally, and exits 0.
+3. **Exiting the agent *without* signalling Ralph** — `/exit`, a `q` command, or any other in-agent quit — leaves the decision to the agent's exit status:
+   - **Status 0** — successful pass. Ralph continues to handoff and the next pass.
+   - **Status 130** — Ralph exits 130, reported as `child process exit status 130 (SIGINT)`.
+   - **Any other nonzero status** — Ralph prints the error log and exits 1.
 
-In short: exiting the AI agent (whether via Ctrl+C, `/exit`, or any other means) does **not** exit Ralph. Ralph just moves on. You must press Ctrl+C repeatedly to break out of the entire Ralph loop.
+In short: Ctrl+C typed at a terminal stops Ralph, because Ralph sits in the
+process group that receives it. Quitting only the agent cleanly does **not** stop
+Ralph — it moves on to the next step.
 
 ### Non-Interactive (Unattended) Mode
 
@@ -79,10 +87,14 @@ Codex has no textual fallback here either. A status-0 Codex handoff whose stderr
 quotes `SIGINT`, `signal 2`, or `task interrupted` — including a Git diff of
 `.ralph/logs/ERROR_LOG.md` — continues normally.
 
-Handoff stderr windows follow the same redirection rule as main passes: the
+Handoff log windows follow the same redirection rule as main passes: the
 unattended handoff truncates `ERROR_LOG`, so its window starts at byte 0, while
-the interactive Codex handoff tees onto the appended `ERROR_LOG` and uses a
-captured pre-invocation offset.
+the interactive handoffs use a captured pre-invocation offset — the Codex branch
+because it tees onto the appended `ERROR_LOG`, the Claude branch because stale
+main-pass stderr is still sitting in the file it does not write to. The appended
+`EXECUTION_LOG` always uses a captured offset, in every branch: it persists
+across runs, so a byte-0 window would let an old run's `task interrupted` line
+classify a later handoff. See [logging.md](logging.md) for the full window table.
 
 #### What an interrupt skips
 
@@ -92,6 +104,16 @@ An interrupt exits before any remaining work at the boundary where it happened:
 |---|---|---|---|
 | Main pass (trap or status 130) | No | No | No |
 | Handoff (trap or status 130) | Stops immediately | No | No |
+
+Interactive runs share the handoff classification and the same
+`exit_for_interrupt` path, so an interactive handoff that exits 130 also stops
+Ralph before the callback. Two interactive caveats:
+
+- The interactive **main pass** checks status 130 directly and has no marker
+  fallback at all: any other nonzero status prints the error log and exits 1.
+- The Claude marker row above is unreachable in an interactive handoff, because
+  that branch sends stderr to the terminal and writes nothing to either log — its
+  inspection window is empty by construction. Status remains authoritative.
 
 Because the unattended handoff redirects stderr into `ERROR_LOG`, Ralph writes
 interrupt conclusions and failure summaries through a saved copy of the original

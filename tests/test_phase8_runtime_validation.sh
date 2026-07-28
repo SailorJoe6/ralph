@@ -840,6 +840,124 @@ if [[ -e "$CALLBACK_SENTINEL2X" ]]; then
   exit 1
 fi
 
+# Case 3a-12: the interactive handoff windows isolate the current invocation.
+#
+# EXECUTION_LOG is append-only and survives across runs, so a `task interrupted`
+# line left there by an earlier unattended run must not classify a later
+# interactive handoff failure. ERROR_LOG likewise: the successful execute pass
+# below writes the exact marker to stderr (a legitimate transcript), and the
+# handoff window must start after it. Both interactive branches (Claude and
+# Codex) are exercised; the expected outcome is an ordinary non-fatal handoff
+# failure, never exit 130.
+HOME2I="$TMP_ROOT/home-interactive-handoff-window"
+PROJECT2I="$TMP_ROOT/project-interactive-handoff-window"
+FAKE_BIN2I="$TMP_ROOT/fake-bin-interactive-handoff-window"
+COUNT_FILE2I="$TMP_ROOT/interactive-handoff-window-count.txt"
+MARKER_SENTINEL2I="$TMP_ROOT/interactive-handoff-window-marker.sentinel"
+mkdir -p "$HOME2I" "$PROJECT2I/.ralph/prompts" "$PROJECT2I/.ralph/plans" \
+  "$PROJECT2I/.ralph/logs" "$FAKE_BIN2I"
+cat > "$FAKE_BIN2I/agent" <<'EOF_FAKE_AGENT_INTERACTIVE_WINDOW'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "fake-agent 0.0.0"
+  exit 0
+fi
+: "${COUNT_FILE:?}"
+printf 'call\n' >> "$COUNT_FILE"
+call_count="$(wc -l < "$COUNT_FILE" | tr -d '[:space:]')"
+
+if [[ "$call_count" == "1" ]]; then
+  # Successful execute pass whose transcript legitimately contains the exact
+  # Claude compatibility marker on its own line. Interactive main passes
+  # truncate ERROR_LOG, so this becomes the whole file. The sentinel records
+  # that the marker really was emitted, because a later pass overwrites
+  # ERROR_LOG before the assertions run.
+  : "${MARKER_SENTINEL:?}"
+  printf 'work done\ntask interrupted\n' >&2
+  printf 'marker emitted to stderr\n' >> "$MARKER_SENTINEL"
+  exit 0
+fi
+
+if [[ "$call_count" == "2" ]]; then
+  # Handoff invocation. Default is an ordinary failure with no marker of its
+  # own; HANDOFF_EXIT=130 turns it into a genuine interrupt.
+  printf 'handoff hit an unrelated error\n' >&2
+  exit "${HANDOFF_EXIT:-7}"
+fi
+
+# Call 3: fail the next interactive main pass so the loop ends deterministically.
+printf 'next pass failure\n' >&2
+exit 7
+EOF_FAKE_AGENT_INTERACTIVE_WINDOW
+chmod +x "$FAKE_BIN2I/agent"
+cp "$FAKE_BIN2I/agent" "$FAKE_BIN2I/claude"
+cp "$FAKE_BIN2I/agent" "$FAKE_BIN2I/codex"
+printf 'INTERACTIVE_WINDOW_EXECUTE_TEXT\n' > "$PROJECT2I/.ralph/prompts/execute.md"
+printf 'INTERACTIVE_WINDOW_HANDOFF_TEXT\n' > "$PROJECT2I/.ralph/prompts/handoff.md"
+printf 'spec\n' > "$PROJECT2I/.ralph/plans/SPECIFICATION.md"
+printf 'plan\n' > "$PROJECT2I/.ralph/plans/EXECUTION_PLAN.md"
+
+INTERACTIVE_WINDOW_SEED_SIZE=0
+seed_interactive_handoff_logs() {
+  printf '' > "$COUNT_FILE2I"
+  rm -f "$PROJECT2I/.ralph/logs/ERROR_LOG.md" "$MARKER_SENTINEL2I"
+  # Stale execution log from an earlier unattended run, including a real
+  # interrupt conclusion and the bare marker line on its own.
+  {
+    printf '\n---\n\nPass 1 (attempt 1):\n'
+    printf 'task interrupted\n'
+    printf '\n--- Ralph interrupted by verified Claude interrupt message. Exiting with status 130. ---\n'
+  } > "$PROJECT2I/.ralph/logs/EXECUTION_LOG.md"
+  INTERACTIVE_WINDOW_SEED_SIZE=$(wc -c < "$PROJECT2I/.ralph/logs/EXECUTION_LOG.md" | tr -d '[:space:]')
+}
+
+# Assert against the seeded prefix only. Ralph appends a failure summary that
+# itself quotes ERROR_LOG (which contains the marker), so asserting on the whole
+# file would pass even if the seed lost its marker line.
+assert_interactive_window_seed_intact() {
+  local seeded
+  seeded="$(head -c "$INTERACTIVE_WINDOW_SEED_SIZE" "$PROJECT2I/.ralph/logs/EXECUTION_LOG.md")"
+  assert_contains "$seeded" "task interrupted" "$1"
+  assert_contains "$seeded" "Pass 1 (attempt 1)" "$1 (stale pass header)"
+}
+
+seed_interactive_handoff_logs
+run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" \
+  env COUNT_FILE="$COUNT_FILE2I" MARKER_SENTINEL="$MARKER_SENTINEL2I" "$START_BIN" --claude
+INTERACTIVE_WINDOW_OUTPUT="$RUN_STDOUT$RUN_STDERR"
+assert_eq "$RUN_STATUS" "1" "stale execution log does not turn an interactive Claude handoff failure into an interrupt"
+assert_not_contains "$INTERACTIVE_WINDOW_OUTPUT" "Exiting with status 130" "interactive Claude handoff ignores stale interrupt text"
+assert_contains "$INTERACTIVE_WINDOW_OUTPUT" "Warning: Handoff failed with status 7; continuing Ralph loop." "interactive Claude handoff failure stays non-fatal"
+assert_eq "$(wc -l < "$COUNT_FILE2I" | tr -d '[:space:]')" "3" "interactive Claude handoff failure continues to the next pass"
+# Guard the fixture itself: the marker and the stale log must really have been
+# present, or the assertions above would pass for the wrong reason.
+assert_exists "$MARKER_SENTINEL2I" "the execute pass really did emit the exact marker on stderr"
+assert_interactive_window_seed_intact "the stale marker line really was in EXECUTION_LOG during the Claude run"
+
+seed_interactive_handoff_logs
+run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" \
+  env COUNT_FILE="$COUNT_FILE2I" MARKER_SENTINEL="$MARKER_SENTINEL2I" "$START_BIN" --codex
+INTERACTIVE_WINDOW_OUTPUT="$RUN_STDOUT$RUN_STDERR"
+assert_eq "$RUN_STATUS" "1" "stale execution log does not turn an interactive Codex handoff failure into an interrupt"
+assert_not_contains "$INTERACTIVE_WINDOW_OUTPUT" "Exiting with status 130" "interactive Codex handoff ignores stale interrupt text"
+assert_contains "$INTERACTIVE_WINDOW_OUTPUT" "Warning: Handoff failed with status 7; continuing Ralph loop." "interactive Codex handoff failure stays non-fatal"
+assert_eq "$(wc -l < "$COUNT_FILE2I" | tr -d '[:space:]')" "3" "interactive Codex handoff failure continues to the next pass"
+assert_exists "$MARKER_SENTINEL2I" "the Codex execute pass really did emit the exact marker on stderr"
+assert_interactive_window_seed_intact "the stale marker line was present for the Codex run too"
+
+# Positive control: narrowing the windows must not disable genuine interrupt
+# classification at the interactive handoff boundary. A real status 130 there
+# still exits 130 before the next pass.
+seed_interactive_handoff_logs
+run_start "$PROJECT2I" "$HOME2I" "$FAKE_BIN2I" \
+  env COUNT_FILE="$COUNT_FILE2I" MARKER_SENTINEL="$MARKER_SENTINEL2I" HANDOFF_EXIT=130 \
+  "$START_BIN" --claude
+INTERACTIVE_WINDOW_OUTPUT="$RUN_STDOUT$RUN_STDERR"
+assert_eq "$RUN_STATUS" "130" "a genuine status 130 at the interactive handoff still exits 130"
+assert_contains "$INTERACTIVE_WINDOW_OUTPUT" "Ralph interrupted by handoff child process exit status 130 (SIGINT). Exiting with status 130." "interactive handoff interrupt names its source"
+assert_eq "$(wc -l < "$COUNT_FILE2I" | tr -d '[:space:]')" "2" "interactive handoff interrupt stops before the next pass"
+
 # Case 3b: --unattended outside execute phase stays interactive and suppresses the unattended banner.
 HOME2B="$TMP_ROOT/home-unattended-plan"
 PROJECT2B="$TMP_ROOT/project-unattended-plan"

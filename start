@@ -1064,6 +1064,14 @@ while :; do
             if [[ -f "$ERROR_LOG" ]]; then
               error_offset=$(wc -c < "$ERROR_LOG")
             fi
+            # EXECUTION_LOG is append-only and survives across runs, so an
+            # offset of 0 would scan the whole history. Start at the current
+            # size: an interactive handoff writes nothing here, so the window
+            # is empty and stale content cannot classify this invocation.
+            handoff_output_offset=0
+            if [[ -f "$EXECUTION_LOG" ]]; then
+              handoff_output_offset=$(wc -c < "$EXECUTION_LOG")
+            fi
             if [[ -n "$CONTAINER_NAME" ]]; then
               set_container_exec_flags "$handoff_require_tty"
               if [[ -n "$codex_session_id" ]]; then
@@ -1083,7 +1091,7 @@ while :; do
             # Interactive handoff tees stderr onto the appended ERROR_LOG, so
             # this invocation's window starts at the captured offset. Codex has
             # no text fallback, so the window is only used for diagnostics here.
-            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" 0
+            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" "$handoff_output_offset"
           else
             handoff_claude_flags=("${PERM_CLAUDE_FLAGS[@]}")
             handoff_claude_teammate_flags=()
@@ -1098,6 +1106,13 @@ while :; do
             if [[ -f "$ERROR_LOG" ]]; then
               error_offset=$(wc -c < "$ERROR_LOG")
             fi
+            # Same rule for the appended EXECUTION_LOG: an offset of 0 would let
+            # a `task interrupted` line left by an earlier unattended run
+            # classify this invocation as an interrupt.
+            handoff_output_offset=0
+            if [[ -f "$EXECUTION_LOG" ]]; then
+              handoff_output_offset=$(wc -c < "$EXECUTION_LOG")
+            fi
             if [[ -n "$CONTAINER_NAME" ]]; then
               set_container_exec_flags "$handoff_require_tty"
               container_exec claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1
@@ -1105,7 +1120,7 @@ while :; do
               claude "${handoff_claude_flags[@]}" "${handoff_claude_teammate_flags[@]}" --continue "$handoff_text" 2>&1
             fi
             handoff_status=$?
-            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" 0
+            finish_handoff "$handoff_status" "$ERROR_LOG" "$error_offset" "$EXECUTION_LOG" "$handoff_output_offset"
           fi
         fi
       fi

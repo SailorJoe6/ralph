@@ -35,11 +35,22 @@ matches the redirection mode:
 | `ERROR_LOG` (main pass) | truncating (`2>`) | byte 0 |
 | `ERROR_LOG` (unattended handoff) | truncating (`2>`) | byte 0 |
 | `ERROR_LOG` (interactive Codex handoff) | appending (`tee -a`) | byte offset captured before the invocation |
-| `EXECUTION_LOG` | appending (`>>`) | byte offset captured before the attempt |
+| `ERROR_LOG` (interactive Claude handoff) | not written (stderr goes to the terminal) | byte offset captured before the invocation, so the window is empty |
+| `EXECUTION_LOG` (main pass, unattended handoff) | appending (`>>`) | byte offset captured before the attempt or invocation |
+| `EXECUTION_LOG` (interactive handoffs) | not written by the agent | byte offset captured before the invocation, so the window is empty |
 
 This keeps a large log from a prior pass from hiding the current attempt's stderr
 in a diagnostic block, and keeps stale content from being read as current
 evidence.
+
+Whenever `EXECUTION_LOG` already exists, its window starts at the captured size,
+never at byte 0. The file is append-only and survives across runs, so byte 0
+would mean "scan the whole history" — an interrupt conclusion or a
+`task interrupted` line written by an earlier unattended run could then classify
+a later invocation. Branches that write nothing to `EXECUTION_LOG` (both
+interactive handoffs) capture the size anyway, which yields an empty window rather
+than the entire file. On a first run the file does not exist yet, so the offset
+stays 0 and the window is empty either way.
 
 **Handoff Logging**
 

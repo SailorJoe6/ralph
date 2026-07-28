@@ -29,7 +29,12 @@ tracker.
   Building the real-SIGINT test exposed a genuine runtime defect (`ralph-daa`):
   on hosts without `setsid` the interrupt forward targeted Ralph's *own* process
   group. Both are fixed and covered. Evidence is under "Slice 2 results" below.
-  All ten specification verification requirements are now automated and passing.
+- **Slice 2 follow-up: COMPLETE** (`ralph-5fg`). A post-completion audit of the
+  shipped code against the specification found requirement 4 still violated at
+  the two *interactive* handoff call sites, which passed a hardcoded
+  `EXECUTION_LOG` offset of 0. Fixed and covered by runtime case 3a-12. Evidence
+  is under "Slice 2 follow-up results" below. All ten specification verification
+  requirements are now automated and passing.
 
 ## Current-State Audit
 
@@ -429,6 +434,75 @@ the what-an-interrupt-skips matrix, and a signal-forwarding/process-group
 section. `docs/logging.md` gains per-branch handoff log windows and a handoff
 logging section covering the saved-console-stderr rule.
 
+### Slice 2 follow-up results (`ralph-5fg`, delivered)
+
+The Slice 2 closeout declared the milestone complete. A later independent audit
+of `start` against the specification — not of the plan's own claims — found
+specification requirement 4 still violated in the code Slice 2 shipped.
+
+**Defect.** `EXECUTION_LOG` is append-only and survives across runs, so an offset
+of 0 means "scan the entire history", not "scan nothing". Both interactive handoff
+call sites passed a literal `0` for that window while carefully computing a real
+offset for `ERROR_LOG`. A `task interrupted` line left in `EXECUTION_LOG.md` by
+any earlier unattended run therefore classified a *later* interactive Claude
+handoff failure as an interrupt.
+
+Measured end-to-end against the pre-fix runtime: an interactive Claude run whose
+handoff fails with status 7 exits **130** with
+`Ralph interrupted by verified Claude interrupt message during handoff`, skipping
+the callback and next pass. Expected 1 with a non-fatal warning.
+
+**Fix.** Capture the pre-invocation `EXECUTION_LOG` size in both interactive
+branches, matching the unattended handoff pattern. Neither branch writes to that
+log, so the window is empty by construction rather than unbounded.
+
+**Why Slice 2 missed it.** Every handoff case (3a-6 … 3a-11) runs `--unattended`.
+Neither interactive `finish_handoff` call site had any classification coverage, so
+requirement 9 was only proven for main-pass and unattended-handoff windows.
+
+Tests added — runtime case 3a-12, covering both interactive branches:
+
+| Requirement | Coverage |
+|---|---|
+| Stale `EXECUTION_LOG` marker cannot classify an interactive Claude handoff failure | 3a-12 Claude run (status 1, non-fatal warning, next pass reached) |
+| Same for the interactive Codex branch | 3a-12 Codex run |
+| Narrowing the window does not disable genuine handoff interrupts | 3a-12 positive control (`HANDOFF_EXIT=130` → exit 130, source named, next pass skipped) |
+| The fixture is load-bearing | `MARKER_SENTINEL` plus `assert_interactive_window_seed_intact`, which asserts on the seeded prefix only |
+
+Reproduction and falsification:
+
+```bash
+bash tests/test_phase8_runtime_validation.sh   # PASS
+bash -n start tests/test_phase8_runtime_validation.sh
+git worktree add /tmp/prefix_ralph HEAD --detach   # pre-fix runtime
+```
+
+Three mutation checks, each producing the correct diagnosis:
+
+| Mutation | Result |
+|---|---|
+| Case 3a-12 against the pre-fix `start` | FAILS: `expected: 1, actual: 130` |
+| Seeded marker line deleted, pre-fix `start` | FAILS on the fixture guard, not the behavior assertion |
+| Seeded marker line deleted, fixed `start` | FAILS on the fixture guard |
+
+A first draft of the guard asserted on the whole post-run `EXECUTION_LOG` and
+survived deletion of the seed, because Ralph's own failure summary quotes
+`ERROR_LOG` (which legitimately contains the marker). The guard now reads only the
+seeded byte prefix.
+
+Two documentation corrections came out of the same review:
+
+- `docs/interrupts.md` "Interactive Mode" described pre-`bdfe670` behavior
+  ("Ralph continues … it does not stop"). Measured: a terminal Ctrl+C reaches
+  Ralph too, because Ralph is in the signalled foreground process group, so
+  Ralph's own trap exits 130 **regardless of the agent's status** — verified for
+  an agent that absorbs the signal, works 6 more seconds, and exits 0. An
+  intermediate rewrite of mine claimed the opposite (that exit status decides) and
+  was itself wrong; the shipped text is the measured behavior.
+- The handoff parity claim was overstated. The interactive main pass has no marker
+  fallback at all, and the Claude marker row is unreachable in an interactive
+  handoff because that branch writes to neither log. Both caveats are now stated.
+
 ## Verification Traceability
 
 | Specification verification | Delivery slice | Primary evidence | Status |
@@ -441,8 +515,8 @@ logging section covering the saved-console-stderr rule.
 | 6. Ordinary nonzero Codex failure still retries | 1 | Runtime case 3a-4 (4 attempts + final summary) | DONE |
 | 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; case 3a-9 (handoff); `test_diagnostic_retry.sh` Test 7 | DONE |
 | 8. Incidental Claude vocabulary is harmless | 1, 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only`; case 3a-10 (handoff prose) | DONE |
-| 9. Current-attempt log isolation | 1 | Runtime case 3a-5 (stale larger log); Test 7 offset assertions | DONE |
-| 10. Existing suites remain green | 1, 2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at Slice 2 boundary |
+| 9. Current-attempt log isolation | 1, follow-up | Runtime case 3a-5 (stale larger log); Test 7 offset assertions; case 3a-12 (interactive handoff windows) | DONE |
+| 10. Existing suites remain green | 1, 2, follow-up | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at the follow-up boundary |
 
 ## Completion State
 
@@ -451,7 +525,8 @@ logging section covering the saved-console-stderr rule.
 | Condition | State |
 |---|---|
 | Both slice commits on `origin/main` | Slice 1 `bdfe670`, Slice 2 `4a4764f` |
-| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa` |
+| Follow-up defect fixed and pushed | `ralph-5fg` (see "Slice 2 follow-up results") |
+| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa` and `ralph-5fg` |
 | Working tree clean and up to date | `git status --short --branch` → `## main...origin/main` |
 | Every traceability row automated and passing | All 10 rows DONE |
 
@@ -463,7 +538,20 @@ been fully converted into project documentation.
 ## Next Action: Archive This Cycle
 
 No implementation work remains. The only step left is the archive move, tracked
-by `ralph-aud`:
+by `ralph-aud`.
+
+**Read this first if you are the next session.** This section already said "no
+implementation work remains" once before, and it was wrong: an audit of the
+*code* against the *specification* — rather than of this plan's own completion
+claims — found requirement 4 still violated (`ralph-5fg`, fixed above). Before
+archiving, re-verify against the spec, not against this document. Specifically
+worth a fresh look:
+
+- Requirement 4 for every remaining log window, in every branch.
+- Whether any spec requirement is claimed DONE by a test that only exercises one
+  mode (the `--unattended`-only handoff coverage is what hid `ralph-5fg`).
+
+If that audit is clean, do the archive move:
 
 1. Create `.ralph/plans/archive/reliable-interrupt-classification/`.
 2. Move `SPECIFICATION.md`, `EXECUTION_PLAN.md` (this file), and
@@ -500,3 +588,10 @@ of them will reintroduce a fixed bug:
   plain `>&2` writes vanish from the terminal.
 - **Retry counts (`MAX_ATTEMPTS=4`) and backoff delays (0/5/15/45s) are out of
   scope** for interrupt work and were verified unchanged.
+- **Never pass a literal `0` window offset for `EXECUTION_LOG`.** It is
+  append-only and outlives the run, so `0` scans every prior pass. See
+  `ralph-5fg`. Branches that write nothing to it must still capture the current
+  size — that is what makes the window empty.
+- **A "the fixture was really present" guard must read only the seeded prefix.**
+  Ralph appends a failure summary that quotes `ERROR_LOG`, so a whole-file
+  assertion passes even when the seed lost the line it was testing.
