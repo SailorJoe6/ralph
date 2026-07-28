@@ -38,7 +38,7 @@ The decision order is fixed:
 | 1 | Ralph's own SIGINT trap fires | Exit 130 immediately |
 | 2 | Child exits with status 130 | Exit 130, reported as `child process exit status 130 (SIGINT)` |
 | 3 | Child exits with status 0 | Success — continue to handoff and the next pass |
-| 4 | **Claude only**, nonzero non-130 status, and this invocation's output contains a line that is exactly `task interrupted` | Exit 130, reported as `verified Claude interrupt message` |
+| 4 | **Claude only**, nonzero non-130 status, and this invocation's output contains a line that is exactly `task interrupted` starting at column 0 | Exit 130, reported as `verified Claude interrupt message` |
 | 5 | Any other nonzero status | Ordinary failure — diagnostics and the retry policy apply |
 
 A real interrupt is never retried. Ralph prints the authoritative source to
@@ -53,14 +53,32 @@ stderr and appends the same conclusion to `EXECUTION_LOG`.
   `previously interrupted`, `SIGINT`, `signal 2`, `task interrupted`, or a Git
   diff of `.ralph/logs/ERROR_LOG.md` containing all of them.
 - **Claude** keeps a narrow compatibility fallback for CLI signal-handling
-  quirks: the exact whole line `task interrupted` (case-insensitive, surrounding
-  whitespace allowed). The bare word `interrupted`, the strings `sigint` or
-  `signal 2`, prose mentioning an interrupt, and a diff line such as
-  `+task interrupted` are all insufficient on their own.
+  quirks: the whole line `task interrupted` **starting at column 0**,
+  case-insensitive, tolerating only trailing whitespace and a trailing CR.
+  Insufficient on their own: the bare word `interrupted`, the strings `sigint`
+  or `signal 2`, prose mentioning an interrupt, a diff line such as
+  `+task interrupted`, and — importantly — any **indented** occurrence.
+
+  Leading whitespace is deliberately rejected. Claude emits its own interrupt
+  message at column 0, so tolerating indentation adds no verified capability
+  while turning quoted text into process control: a Git diff *context* line is
+  prefixed with a single space, and Markdown code blocks are indented. An
+  earlier revision allowed leading whitespace, which let a diff of
+  `.ralph/logs/ERROR_LOG.md` containing `␣task interrupted` convert an ordinary
+  retriable Claude failure into a non-retriable exit 130 — the same defect class
+  this feature exists to prevent, reproduced on the Claude side.
 
 Log files are diagnostic data, not a process-control channel. Text can only ever
 add an interrupt verdict to a Claude result that has *already* failed; it can
 never override a successful exit for either backend.
+
+The same rule governs the Codex handoff **session id**. Codex prints
+`session id: <id>` at column 0 in its header, before it runs any work, so Ralph
+takes the *first* column-0 header with an id-shaped value and ignores every later
+occurrence. A diffed (`+session id: …`), diff-context, indented, or prose mention
+cannot become the resume target; with no valid header Ralph falls back to
+`exec resume --last`. Without that anchoring, a transcript that quoted a log file
+could send handoff to a foreign rollout.
 
 Inspection is limited to the current invocation. `ERROR_LOG` is truncated per
 attempt, so its window starts at byte 0; `EXECUTION_LOG` is appended, so its
@@ -76,7 +94,7 @@ or container, interactive or unattended — is classified by the same table abov
 |---|---|
 | Status 130 | Exit 130, reported as `handoff child process exit status 130 (SIGINT)` |
 | Status 0 | Success — continue to the callback and the next pass |
-| **Claude only**, nonzero, exact `task interrupted` line in this invocation's output | Exit 130, reported as `verified Claude interrupt message during handoff` |
+| **Claude only**, nonzero, exact column-0 `task interrupted` line in this invocation's output | Exit 130, reported as `verified Claude interrupt message during handoff` |
 | Any other nonzero status | Warning plus a failure summary; the Ralph loop continues |
 
 An ordinary handoff failure stays **non-fatal**: Ralph warns, prints the
@@ -85,7 +103,9 @@ authoritative interrupt ends the run.
 
 Codex has no textual fallback here either. A status-0 Codex handoff whose stderr
 quotes `SIGINT`, `signal 2`, or `task interrupted` — including a Git diff of
-`.ralph/logs/ERROR_LOG.md` — continues normally.
+`.ralph/logs/ERROR_LOG.md` — continues normally. For Claude, an indented marker
+in a quoted diff at this boundary is likewise an ordinary non-fatal failure: the
+warning is printed, the callback runs, and the loop continues.
 
 Handoff log windows follow the same redirection rule as main passes: the
 unattended handoff truncates `ERROR_LOG`, so its window starts at byte 0, while

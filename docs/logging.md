@@ -22,7 +22,11 @@ Ralph classifies each unattended invocation from the child's exit status first:
 a status-0 pass is successful regardless of anything in `ERROR_LOG` or
 `EXECUTION_LOG`. Codex has no textual interrupt fallback at all; Claude keeps one
 narrow compatibility case — an already-failed Claude invocation whose current
-output contains a line that is exactly `task interrupted`. See
+output contains a line that is exactly `task interrupted` starting at column 0.
+Indented occurrences are excluded on purpose, because a Git diff context line and
+a Markdown code block are both indented. The Codex handoff session id is anchored
+the same way: only the first column-0 `session id:` header can be resumed, so a
+diffed or quoted id in the transcript cannot redirect handoff. See
 [interrupts.md](interrupts.md) for the full decision order.
 
 **Log Windows**

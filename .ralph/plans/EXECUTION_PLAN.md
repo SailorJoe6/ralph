@@ -33,8 +33,13 @@ tracker.
   shipped code against the specification found requirement 4 still violated at
   the two *interactive* handoff call sites, which passed a hardcoded
   `EXECUTION_LOG` offset of 0. Fixed and covered by runtime case 3a-12. Evidence
-  is under "Slice 2 follow-up results" below. All ten specification verification
-  requirements are now automated and passing.
+  is under "Slice 2 follow-up results" below.
+- **Second follow-up: COMPLETE** (`ralph-by0`, `ralph-4i0`). The pre-archive
+  audit this plan demanded found two more shipped violations, both reproduced
+  end-to-end before any code changed. Evidence is under "Second follow-up
+  results" below. Two lower-severity diagnostic defects were also found and
+  filed for a separate cycle (`ralph-5k8`, `ralph-dsr`) — they degrade operator
+  diagnostics but cannot misclassify an outcome.
 
 ## Current-State Audit
 
@@ -503,6 +508,111 @@ Two documentation corrections came out of the same review:
   fallback at all, and the Claude marker row is unreachable in an interactive
   handoff because that branch writes to neither log. Both caveats are now stated.
 
+### Second follow-up results (`ralph-by0`, `ralph-4i0`, delivered)
+
+The previous session's closeout said "no implementation work remains" and left
+only the archive move. The audit this plan mandated — of the *code* against the
+*specification*, not of this document's claims — found two more violations. Both
+were reproduced end-to-end against the shipped runtime **before** any code
+changed, so neither is a speculative finding.
+
+**Defect A (`ralph-by0`, P0): the original bug class had reappeared on the Claude
+side.** `claude_interrupt_marker_present` matched
+`^[[:space:]]*task interrupted[[:space:]]*$` — allowing *leading* whitespace —
+and was applied to both `ERROR_LOG` and `EXECUTION_LOG` (where Claude stdout
+lands). A Git diff *context* line carries a single leading space, and Markdown
+code blocks are indented, so quoted text again became process control.
+
+Measured before the fix (`--claude --unattended`, agent exits 1, stderr contains
+a diff of `.ralph/logs/ERROR_LOG.md` whose context line is `␣task interrupted`):
+**exit 130 after 1 attempt**, `Ralph interrupted by verified Claude interrupt
+message`. Expected exit 1 after 4 attempts. The four-attempt retry policy was
+silently deleted and the loop stopped. After the fix: exit 1, 4 attempts, zero
+exit-130 messages.
+
+Fix: anchor the marker at column 0 (`^task interrupted[[:space:]]*$`). Trailing
+whitespace, trailing CR, and case remain tolerated because those are cosmetic;
+indentation is not, because it is the signature of quoted content. Claude emits
+its own message at column 0, so this removes no verified capability.
+
+**Rejected approach — do not re-litigate.** Keeping leading-whitespace tolerance
+and instead trying to *detect* diff/code-block context (e.g. skipping lines after
+a `diff --git` header, or tracking fence state) was considered and rejected: it
+reintroduces transcript parsing as a control channel, which is exactly what
+specification requirement 4 forbids. Column anchoring needs no knowledge of the
+surrounding format.
+
+Note the two fixtures that had to change: case 3a-3 `exact-marker` and case 3a-9
+`handoff-exact-marker` both emitted `␣␣Task Interrupted␣␣`, and Test 7 asserted
+leading-whitespace tolerance outright. Those assertions encoded the defect, so
+the tests passed while the behavior was wrong — a reminder that a green suite
+only proves consistency with whatever the fixtures assume.
+
+**Defect B (`ralph-4i0`, P1): the Codex handoff session id was hijackable by
+quoted log text.** Both handoff call sites extracted it with
+`awk -F 'session id:' '/session id:/ {id=$2} END {print id}'` over the whole
+`ERROR_LOG`, keeping the **last** match anywhere in the file. Specification
+requirement 4 names this exact scenario: "interpret a self-referential diff of
+`ERROR_LOG.md` as control information."
+
+Measured before the fix: a successful Codex pass emitting its real header
+`session id: 1111-REAL-SESSION` followed by a diff of `.ralph/logs/ERROR_LOG.md`
+containing `+session id: 9999-STALE-HIJACK` caused Ralph to run
+`codex … exec resume 9999-STALE-HIJACK`. With the strengthened fixture the
+pre-fix runtime resumed `prose-hijack-session in passing` — an id scraped out of
+an English sentence. Handoff work is written against a foreign or nonexistent
+rollout. After the fix: `resume 1111-REAL-SESSION`.
+
+Fix: `codex_session_id_from_log` requires a column-0 `session id:` header, takes
+the **first** match (the real header precedes any work the agent does), and
+requires an id-shaped value (one `[A-Za-z0-9_-]` token). No valid header means no
+id, so the caller keeps its existing `exec resume --last` fallback.
+
+Tests added:
+
+| Requirement | Coverage |
+|---|---|
+| Indented marker in a quoted diff keeps the 4-attempt schedule (main pass) | Case 3a-3 `diff-context` (diff context line, `+` line, and an indented code block) |
+| Same at the handoff boundary, non-fatal, callback still runs | Case 3a-9 `handoff-diff-context` |
+| Column-0 marker still exits 130 non-retriably | Case 3a-3 `exact-marker`, 3a-9 (fixtures corrected to column 0) |
+| Marker tolerates case, trailing whitespace, trailing CR but not indentation | `test_diagnostic_retry.sh` Test 7 (3 new prose rows: space-, 4-space-, tab-indented) |
+| A diffed/context/indented/prose session id cannot hijack the resume target | Case 3a-6 (4 rival ids below the real header) + `SESSION_HIJACK_SENTINEL` fixture guard |
+| Session id extraction unit behavior (first match, id shape, empty, missing file) | Test 8, 10 assertions, `awk`-extracted from `start` so it cannot drift |
+
+Reproduction and falsification:
+
+```bash
+bash tests/test_diagnostic_retry.sh            # 56 passed, 0 failed
+bash tests/test_phase8_runtime_validation.sh   # PASS
+bash -n start tests/test_diagnostic_retry.sh tests/test_phase8_runtime_validation.sh
+git worktree add /tmp/prefix_by0 HEAD --detach  # pre-fix runtime
+```
+
+| Mutation | Result |
+|---|---|
+| New Test 7 rows against pre-fix `start` | FAILS 3×: `expected failure, got interrupt-marker` |
+| Case 3a-3 `diff-context` against pre-fix `start` | FAILS: `expected: 1, actual: 130` |
+| Case 3a-6 hijack rows against pre-fix `start` | FAILS: resumed `prose-hijack-session in passing` |
+| Test 8 against pre-fix `start` | FAILS on the extraction guard (helper absent) |
+
+Full gate after both fixes: four CLI help smokes exit 0; eight of nine suites
+pass. `test_update_check.sh` fails at "accepted update confirmation" and fails
+**identically with all five changed files stashed** — pre-existing `ralph-hr2`.
+ShellCheck is still not installed; recorded rather than added as a dependency.
+
+Documentation: `docs/interrupts.md` and `docs/logging.md` now state the column-0
+anchoring for both the Claude marker and the Codex session id, and explain *why*
+indentation is rejected.
+
+### Why two audits in a row found shipped violations
+
+Both misses share one shape: **a requirement was proven in one mode and assumed
+in the others.** `ralph-5fg` hid behind handoff coverage that was
+`--unattended`-only. `ralph-by0` and `ralph-4i0` hid behind fixtures that
+asserted the buggy behavior was correct. A green suite is evidence about the
+fixtures, not about the specification. Before declaring this cycle done again,
+prefer adversarial repro against the shipped runtime over re-reading this plan.
+
 ## Verification Traceability
 
 | Specification verification | Delivery slice | Primary evidence | Status |
@@ -514,9 +624,9 @@ Two documentation corrections came out of the same review:
 | 5. Child status 130 is non-retriable | 1 | Runtime case 3a-1 (single attempt); case 3a-7 (no sentinels) | DONE |
 | 6. Ordinary nonzero Codex failure still retries | 1 | Runtime case 3a-4 (4 attempts + final summary) | DONE |
 | 7. Verified Claude interrupt remains non-retriable | 1, 2 | Runtime case 3a-3 `exact-marker`; case 3a-9 (handoff); `test_diagnostic_retry.sh` Test 7 | DONE |
-| 8. Incidental Claude vocabulary is harmless | 1, 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only`; case 3a-10 (handoff prose) | DONE |
-| 9. Current-attempt log isolation | 1, follow-up | Runtime case 3a-5 (stale larger log); Test 7 offset assertions; case 3a-12 (interactive handoff windows) | DONE |
-| 10. Existing suites remain green | 1, 2, follow-up | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`) | DONE at the follow-up boundary |
+| 8. Incidental Claude vocabulary is harmless | 1, 2, follow-up 2 | Runtime case 3a-3 `success-with-vocabulary` / `prose-only` / `diff-context`; case 3a-9 `handoff-diff-context`; case 3a-10 (handoff prose); Test 7 indented rows | DONE |
+| 9. Current-attempt log isolation | 1, follow-ups 1-2 | Runtime case 3a-5 (stale larger log); Test 7 offset assertions; case 3a-12 (interactive handoff windows); case 3a-6 + Test 8 (session id cannot be read from quoted log text) | DONE |
+| 10. Existing suites remain green | 1, 2, follow-ups 1-2 | Full project quality gate (8/9 suites; `test_update_check.sh` pre-existing `ralph-hr2`, verified identical with changes stashed) | DONE at the second follow-up boundary |
 
 ## Completion State
 
@@ -525,10 +635,11 @@ Two documentation corrections came out of the same review:
 | Condition | State |
 |---|---|
 | Both slice commits on `origin/main` | Slice 1 `bdfe670`, Slice 2 `4a4764f` |
-| Follow-up defect fixed and pushed | `ralph-5fg` (see "Slice 2 follow-up results") |
-| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa` and `ralph-5fg` |
+| Follow-up defects fixed and pushed | `ralph-5fg` (follow-up 1); `ralph-by0` + `ralph-4i0` (follow-up 2) |
+| Implementation beads closed with evidence | `ralph-b6h`, `ralph-6u8`, plus the discovered `ralph-daa`, `ralph-5fg`, `ralph-by0`, `ralph-4i0` |
 | Working tree clean and up to date | `git status --short --branch` → `## main...origin/main` |
 | Every traceability row automated and passing | All 10 rows DONE |
+| Out-of-scope defects filed, not silently dropped | `ralph-5k8`, `ralph-dsr` (diagnostic quality; cannot misclassify an outcome) |
 
 Specification requirements 1-6 and verification requirements 1-10 are all
 implemented, documented, and covered by automated tests. The runtime behavior
@@ -537,19 +648,34 @@ been fully converted into project documentation.
 
 ## Next Action: Archive This Cycle
 
-No implementation work remains. The only step left is the archive move, tracked
-by `ralph-aud`.
+No implementation work remains for this specification. The only step left is the
+archive move, tracked by `ralph-aud`.
 
-**Read this first if you are the next session.** This section already said "no
-implementation work remains" once before, and it was wrong: an audit of the
-*code* against the *specification* — rather than of this plan's own completion
-claims — found requirement 4 still violated (`ralph-5fg`, fixed above). Before
-archiving, re-verify against the spec, not against this document. Specifically
-worth a fresh look:
+**Read this first if you are the next session.** This section has now claimed "no
+implementation work remains" **twice** and been wrong both times. Round one missed
+`ralph-5fg` (requirement 4 at the interactive handoff sites). Round two — the
+audit that round one's warning demanded — found `ralph-by0` and `ralph-4i0`, both
+reproduced end-to-end against the shipped runtime. The warning worked; the plan's
+own completion claims did not.
 
-- Requirement 4 for every remaining log window, in every branch.
-- Whether any spec requirement is claimed DONE by a test that only exercises one
-  mode (the `--unattended`-only handoff coverage is what hid `ralph-5fg`).
+So: do **not** archive on the strength of this document. Re-verify against
+`SPECIFICATION.md`, and specifically try to *break* the runtime rather than
+confirm it. What has actually caught defects, in order of yield:
+
+1. Writing a fake agent that emits adversarial transcript content (diffs of the
+   logs, quoted markers, rival session ids, indented text) and running the real
+   `start` end-to-end. All three rounds' defects surfaced this way.
+2. Asking whether a fixture *asserts* the current behavior rather than the
+   specified behavior. `ralph-by0` lived inside two green fixtures and one green
+   unit assertion for two slices.
+3. Enumerating a requirement across every branch — backend × interactive/
+   unattended × main/handoff × host/container — and asking which cells are
+   assumed rather than proven.
+
+Known-unproven cells, if you want the highest-yield next audit: no classification
+coverage exists for the **container** invocation branch at any boundary, and no
+real-SIGINT coverage exists at the handoff boundary (case 3a-11 is main-pass
+only). Neither is a known defect — they are gaps where a defect could hide.
 
 If that audit is clean, do the archive move:
 
@@ -565,6 +691,21 @@ Do **not** treat the remaining open beads (`ralph-699`, `ralph-hr2`, `ralph-605`
 `ralph-azu`, `ralph-fiq`) as part of this cycle; none are related to this
 specification. `ralph-hr2` is the pre-existing `test_update_check.sh` failure
 that this cycle's quality gate deliberately tolerated.
+
+`ralph-5k8` and `ralph-dsr` **are** related but deliberately out of scope: both
+degrade operator diagnostics without being able to misclassify an outcome, so
+they do not block the archive. Each is filed with a measured repro:
+
+- `ralph-5k8`: `capture_diagnostic` appends the error dump into the same
+  `EXECUTION_LOG` window it then reads, so "Last 20 lines of output from this
+  pass" prints the stderr transcript instead of the pass output. Measured with a
+  Codex agent emitting 2 stdout and 40 stderr lines: the block showed
+  `CODEX-TRANSCRIPT-STDERR line 23-40` and no stdout at all.
+- `ralph-dsr`: `print_failure_summary` ignores offsets and tails the whole
+  `ERROR_LOG`, so an interactive handoff failure shows stale main-pass stderr.
+  Measured: handoff failed with status 9 printing `HANDOFF-REAL-ERROR: …`; the
+  summary printed `MAIN-PASS-STDERR-NOISE` and the real error appeared zero
+  times in the console output.
 
 ## Constraints a Future Change Must Not Break
 
@@ -588,6 +729,17 @@ of them will reintroduce a fixed bug:
   plain `>&2` writes vanish from the terminal.
 - **Retry counts (`MAX_ATTEMPTS=4`) and backoff delays (0/5/15/45s) are out of
   scope** for interrupt work and were verified unchanged.
+- **Text taken from a log must be anchored at column 0.** Both the Claude
+  interrupt marker and the Codex handoff session id are read out of transcripts
+  that quote diffs, code blocks, and log files. A Git diff *context* line begins
+  with a single space and code blocks are indented, so leading-whitespace
+  tolerance is what converts quoted data into process control. See `ralph-by0`
+  and `ralph-4i0`. Do not "fix" this by parsing diff or fence context instead —
+  that reintroduces the transcript as a control channel.
+- **When reading a header out of a log, take the FIRST match, not the last.** The
+  real Codex `session id:` header precedes any work the agent does, so everything
+  after it is transcript data. The old `END { print id }` awk idiom took the last
+  match and resumed whatever id the agent happened to quote (`ralph-4i0`).
 - **Never pass a literal `0` window offset for `EXECUTION_LOG`.** It is
   append-only and outlives the run, so `0` scans every prior pass. See
   `ralph-5fg`. Branches that write nothing to it must still capture the current

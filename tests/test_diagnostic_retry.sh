@@ -511,16 +511,26 @@ USE_CODEX=0 assert_outcome "success" "Claude status 0 with exact marker -> succe
 # Codex has no textual fallback; the same content is an ordinary failure.
 USE_CODEX=1 assert_outcome "failure" "Codex nonzero with exact marker -> failure" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
 
-# Claude's fallback is limited to the exact whole line, whitespace tolerant.
+# Claude's fallback is limited to the whole line at column 0. Case and trailing
+# whitespace are tolerated; leading whitespace is not (see ralph-by0).
 USE_CODEX=0 assert_outcome "interrupt-marker" "Claude nonzero with exact marker -> interrupt-marker" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
-printf '   Task Interrupted   \n' > "$CLASSIFY_ERR"
-USE_CODEX=0 assert_outcome "interrupt-marker" "Claude marker is case- and whitespace-tolerant" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+printf 'Task Interrupted   \n' > "$CLASSIFY_ERR"
+USE_CODEX=0 assert_outcome "interrupt-marker" "Claude marker is case- and trailing-whitespace-tolerant" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
+printf 'task interrupted\r\n' > "$CLASSIFY_ERR"
+USE_CODEX=0 assert_outcome "interrupt-marker" "Claude marker tolerates a trailing CR" 7 "$CLASSIFY_ERR" 0 "$CLASSIFY_OUT" 0
 
 # Prose, quoted data, and diffs containing the vocabulary are not markers.
+# The indented forms are the ralph-by0 regression: a Git diff context line is
+# prefixed with a single space and a Markdown code block is indented, so leading
+# whitespace must never qualify.
 for prose in \
   'the turn was previously interrupted' \
   'matched against "task interrupted" in the fixture' \
   '+task interrupted' \
+  '-task interrupted' \
+  ' task interrupted' \
+  '    task interrupted' \
+  '	task interrupted' \
   'sigint' \
   'signal 2' \
   'interrupted'; do
@@ -544,6 +554,77 @@ USE_CODEX=0 assert_outcome "interrupt-marker" "Claude offset includes current in
 
 # Missing log files must not crash classification.
 USE_CODEX=0 assert_outcome "failure" "Claude missing logs -> failure" 7 "$TMP_DIR/no-such-error.log" 0 "$TMP_DIR/no-such-output.log" 0
+
+# --- Test 8: codex_session_id_from_log (extracted from start) ---
+echo "Test 8: codex_session_id_from_log"
+
+# Extract the real helper so this suite exercises shipped code.
+SESSION_LIB="$TMP_DIR/session.sh"
+awk '
+  /^codex_session_id_from_log\(\) \{$/ { capture = 1 }
+  capture { print }
+  /^\}$/ { capture = 0 }
+' "$START_SCRIPT" > "$SESSION_LIB"
+
+if ! grep -q "^codex_session_id_from_log() {" "$SESSION_LIB"; then
+  echo "FAIL: could not extract codex_session_id_from_log from start" >&2
+  TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# shellcheck source=/dev/null
+source "$SESSION_LIB"
+
+SESSION_LOG="$TMP_DIR/session_err.log"
+
+assert_session_id() {
+  local expected="$1"
+  local label="$2"
+  local actual
+  actual="$(codex_session_id_from_log "$SESSION_LOG")"
+  if [[ "$actual" == "$expected" ]]; then
+    pass "$label"
+  else
+    echo "FAIL: $label (expected '$expected', got '$actual')" >&2
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+  fi
+}
+
+# The plain header case.
+printf 'session id: 0199abcd-1234-7890-abcd-ef0123456789\n' > "$SESSION_LOG"
+assert_session_id "0199abcd-1234-7890-abcd-ef0123456789" "column-0 header yields the session id"
+
+# ralph-4i0: the real header precedes the transcript, so the FIRST match wins and
+# quoted/diffed/indented occurrences below it are ignored.
+{
+  printf 'session id: real-session\n'
+  printf 'diff --git a/.ralph/logs/ERROR_LOG.md b/.ralph/logs/ERROR_LOG.md\n'
+  printf '+session id: diffed-hijack\n'
+  printf ' session id: context-hijack\n'
+  printf '  session id: indented-hijack\n'
+  printf 'the log said session id: prose-hijack in passing\n'
+} > "$SESSION_LOG"
+assert_session_id "real-session" "quoted and diffed session ids cannot hijack the resume target"
+
+# With no valid header at all, the caller must fall back to 'resume --last'.
+for bogus in '+session id: diffed-only' ' session id: context-only' \
+  '  session id: indented-only' 'prose mentions session id: nope'; do
+  printf '%s\n' "$bogus" > "$SESSION_LOG"
+  assert_session_id "" "no column-0 header means no session id: $bogus"
+done
+
+# A header with no id-shaped value is not usable either.
+printf 'session id:\n' > "$SESSION_LOG"
+assert_session_id "" "an empty header value yields no session id"
+printf 'session id: not a single token\n' > "$SESSION_LOG"
+assert_session_id "" "a multi-token header value yields no session id"
+
+# Trailing whitespace and CR are tolerated on a real header.
+printf 'session id: trailing-ws-session   \r\n' > "$SESSION_LOG"
+assert_session_id "trailing-ws-session" "trailing whitespace and CR are trimmed"
+
+# A missing log must not crash.
+SESSION_LOG="$TMP_DIR/no-such-session.log"
+assert_session_id "" "a missing error log yields no session id"
 
 # --- Summary ---
 echo ""

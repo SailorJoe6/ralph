@@ -387,11 +387,24 @@ case "${CLAUDE_CASE:-}" in
     exit 0
     ;;
   exact-marker)
-    printf 'starting work\n  Task Interrupted  \n' >&2
+    # Claude emits its interrupt message at column 0. Trailing whitespace and
+    # mixed case are tolerated; leading whitespace is not (see diff-context).
+    printf 'starting work\nTask Interrupted  \n' >&2
     exit 1
     ;;
   prose-only)
     printf 'the model said task interrupted in a sentence about interrupts\n' >&2
+    exit 1
+    ;;
+  diff-context)
+    # ralph-by0: Claude quotes a Git diff of the error log. A diff *context*
+    # line carries a single leading space and an added line carries '+', so
+    # neither may be accepted as a verified interrupt message.
+    printf 'diff --git a/.ralph/logs/ERROR_LOG.md b/.ralph/logs/ERROR_LOG.md\n' >&2
+    printf '@@ -1,3 +1,4 @@\n' >&2
+    printf ' task interrupted\n' >&2
+    printf '+task interrupted\n' >&2
+    printf '\n```\n    task interrupted\n```\n' >&2
     exit 1
     ;;
 esac
@@ -423,6 +436,17 @@ printf '' > "$COUNT_FILE2C1"
 run_start "$PROJECT2C1" "$HOME2C1" "$FAKE_BIN2C1" env COUNT_FILE="$COUNT_FILE2C1" CLAUDE_CASE=prose-only "$START_BIN" --unattended
 assert_eq "$RUN_STATUS" "1" "Claude prose containing interrupt words is an ordinary failure"
 assert_eq "$(wc -l < "$COUNT_FILE2C1" | tr -d '[:space:]')" "4" "Claude prose failure uses the full four-attempt schedule"
+
+# ralph-by0: an indented marker inside a quoted Git diff of the error log must
+# stay an ordinary retriable failure. Leading-whitespace tolerance previously
+# made a diff context line ("␣task interrupted") a verified interrupt, which
+# deleted the four-attempt schedule and stopped the loop with exit 130.
+printf '' > "$COUNT_FILE2C1"
+run_start "$PROJECT2C1" "$HOME2C1" "$FAKE_BIN2C1" env COUNT_FILE="$COUNT_FILE2C1" CLAUDE_CASE=diff-context "$START_BIN" --unattended
+assert_eq "$RUN_STATUS" "1" "an indented marker in a quoted diff is not a Claude interrupt"
+assert_not_contains "$RUN_STDERR" "Exiting with status 130" "a diff of ERROR_LOG.md cannot interrupt a Claude pass"
+assert_eq "$(wc -l < "$COUNT_FILE2C1" | tr -d '[:space:]')" "4" "a diff-context marker keeps the four-attempt schedule"
+assert_contains "$(cat "$PROJECT2C1/.ralph/logs/ERROR_LOG.md")" " task interrupted" "the diff-context fixture really emitted an indented marker"
 
 # Case 3a-4: Codex never uses a text fallback. An ordinary nonzero Codex
 # failure whose stderr contains the exact marker still retries four times.
@@ -562,13 +586,25 @@ if [[ "$count" == "1" ]]; then
       exit 130
       ;;
   esac
+  # The real header comes first, at column 0. Everything after it is transcript
+  # data that must never become the resume target (ralph-4i0): a diffed session
+  # id, an indented one, and a prose mention all appear below the real one.
+  # Record that the hijack candidates really were emitted. Later passes truncate
+  # ERROR_LOG, so a post-run assertion on that file would prove nothing.
+  if [[ -n "${SESSION_HIJACK_SENTINEL:-}" ]]; then
+    printf 'diffed-hijack-session emitted\n' >> "$SESSION_HIJACK_SENTINEL"
+  fi
   cat >&2 <<'EOF_EXECUTE_TRANSCRIPT'
 session id: handoff-boundary-session
 thinking: the turn was previously interrupted, so I re-read the plan
 diff --git a/.ralph/logs/ERROR_LOG.md b/.ralph/logs/ERROR_LOG.md
++session id: diffed-hijack-session
+ session id: context-line-hijack-session
 +task interrupted
 +sigint
 +signal 2
+  session id: indented-hijack-session
+the log said session id: prose-hijack-session in passing
 task_complete
 EOF_EXECUTE_TRANSCRIPT
   exit 0
@@ -592,8 +628,17 @@ EOF_HANDOFF_TRANSCRIPT
       exit 130
       ;;
     handoff-exact-marker)
-      printf 'starting handoff\n  Task Interrupted  \n' >&2
+      # Column 0, as real Claude emits it. Trailing whitespace and case vary.
+      printf 'starting handoff\nTask Interrupted  \n' >&2
       exit 1
+      ;;
+    handoff-diff-context)
+      # ralph-by0 at the handoff boundary: an indented marker inside a quoted
+      # diff of the error log must remain an ordinary non-fatal failure.
+      printf 'diff --git a/.ralph/logs/ERROR_LOG.md b/.ralph/logs/ERROR_LOG.md\n' >&2
+      printf ' task interrupted\n' >&2
+      printf '+task interrupted\n' >&2
+      exit 7
       ;;
     handoff-prose-failure)
       printf 'the model wrote task interrupted inside a sentence\n' >&2
@@ -626,8 +671,9 @@ printf 'HANDOFF_BOUNDARY_HANDOFF_TEXT\n' > "$PROJECT2H/.ralph/prompts/handoff.md
 printf 'spec\n' > "$PROJECT2H/.ralph/plans/SPECIFICATION.md"
 printf 'plan\n' > "$PROJECT2H/.ralph/plans/EXECUTION_PLAN.md"
 
+SESSION_HIJACK_SENTINEL2H="$TMP_ROOT/handoff-boundary-session-hijack.sentinel"
 reset_handoff_boundary() {
-  rm -f "$ARGS_LOG2H" "$COUNT_FILE2H" "$CALLBACK_SENTINEL2H"
+  rm -f "$ARGS_LOG2H" "$COUNT_FILE2H" "$CALLBACK_SENTINEL2H" "$SESSION_HIJACK_SENTINEL2H"
   rm -f "$PROJECT2H/.ralph/logs/EXECUTION_LOG.md" "$PROJECT2H/.ralph/logs/ERROR_LOG.md"
 }
 
@@ -636,6 +682,7 @@ reset_handoff_boundary() {
 reset_handoff_boundary
 run_start "$PROJECT2H" "$HOME2H" "$FAKE_BIN2H" \
   env ARGS_LOG="$ARGS_LOG2H" COUNT_FILE="$COUNT_FILE2H" HANDOFF_CASE=handoff-success-vocabulary \
+  SESSION_HIJACK_SENTINEL="$SESSION_HIJACK_SENTINEL2H" \
   "$START_BIN" --codex --unattended --callback "$CALLBACK2H"
 assert_eq "$RUN_STATUS" "1" "successful Codex handoff continues to the later failure"
 assert_not_contains "$RUN_STDERR" "Exiting with status 130" "interrupt vocabulary in successful Codex handoff stderr is harmless"
@@ -647,6 +694,16 @@ HANDOFF_OK_CALL="$(sed -n '2p' "$ARGS_LOG2H")"
 assert_contains "$HANDOFF_OK_CALL" "[exec][resume]" "handoff invocation is a Codex resume"
 assert_contains "$HANDOFF_OK_CALL" "[HANDOFF_BOUNDARY_HANDOFF_TEXT]" "handoff invocation receives the handoff prompt"
 assert_contains "$HANDOFF_OK_CALL" "[handoff-boundary-session]" "unattended Codex handoff resumes the recorded session id"
+# ralph-4i0: the transcript below the real header quotes four other session ids
+# (diffed, diff-context, indented, and in prose). None may become the resume
+# target, or handoff writes against a foreign rollout.
+for hijack in diffed-hijack-session context-line-hijack-session \
+  indented-hijack-session prose-hijack-session; do
+  assert_not_contains "$HANDOFF_OK_CALL" "[$hijack]" "quoted session id '$hijack' cannot hijack the handoff resume"
+done
+# Guard the fixture: the hijack candidates really were emitted. Later passes
+# truncate ERROR_LOG, so only a sentinel can prove this.
+assert_exists "$SESSION_HIJACK_SENTINEL2H" "the execute transcript really quoted rival session ids"
 assert_exists "$CALLBACK_SENTINEL2H" "callback runs after a successful handoff"
 
 # Case 3a-7: child status 130 in the main pass runs neither handoff nor callback.
@@ -701,6 +758,19 @@ assert_not_contains "$RUN_STDERR" "Exiting with status 130" "Codex handoff has n
 assert_contains "$RUN_STDERR" "Warning: Handoff failed with status 1; continuing Ralph loop." "Codex handoff marker text is an ordinary handoff failure"
 assert_eq "$(wc -l < "$ARGS_LOG2H" | tr -d '[:space:]')" "6" "failed Codex handoff still continues the loop"
 assert_contains "$(sed -n '3p' "$ARGS_LOG2H")" "[HANDOFF_BOUNDARY_EXECUTE_TEXT]" "the loop step after a failed Codex handoff is an execute pass"
+
+# ralph-by0 at the handoff boundary: an indented marker inside a quoted diff of
+# the error log is an ordinary non-fatal handoff failure for Claude too, so the
+# loop continues and the callback still runs.
+reset_handoff_boundary
+run_start "$PROJECT2H" "$HOME2H" "$FAKE_BIN2H" \
+  env ARGS_LOG="$ARGS_LOG2H" COUNT_FILE="$COUNT_FILE2H" HANDOFF_CASE=handoff-diff-context \
+  "$START_BIN" --unattended --callback "$CALLBACK2H"
+assert_eq "$RUN_STATUS" "1" "an indented marker in a handoff diff is not a Claude interrupt"
+assert_not_contains "$RUN_STDERR" "Exiting with status 130" "a handoff diff of ERROR_LOG.md cannot interrupt Ralph"
+assert_contains "$RUN_STDERR" "Warning: Handoff failed with status 7; continuing Ralph loop." "handoff diff-context text stays a non-fatal failure"
+assert_eq "$(wc -l < "$ARGS_LOG2H" | tr -d '[:space:]')" "6" "handoff diff-context failure continues the loop"
+assert_exists "$CALLBACK_SENTINEL2H" "callback still runs after a handoff diff-context failure"
 
 # Case 3a-10: an ordinary non-interrupt handoff failure keeps its warning, its
 # failure summary, its non-fatal continuation, and the callback.

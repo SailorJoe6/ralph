@@ -508,8 +508,17 @@ run_noninteractive_cmd() {
   return $status
 }
 
-# Claude compatibility marker: the exact whole line "task interrupted",
-# case-insensitive and tolerant of surrounding whitespace only.
+# Claude compatibility marker: the whole line "task interrupted" starting at
+# column 0, case-insensitive, tolerating only trailing whitespace and CR.
+#
+# Leading whitespace is deliberately NOT tolerated. Claude emits its own
+# interrupt message at column 0, so leading-whitespace tolerance adds no
+# verified capability while admitting quoted text as process control: a Git
+# diff *context* line is prefixed with a single space, and Markdown code blocks
+# are indented. An earlier revision matched '^[[:space:]]*', which let a diff of
+# ERROR_LOG.md containing " task interrupted" turn an ordinary retriable Claude
+# failure into a non-retriable exit 130 (ralph-by0) — the same defect class this
+# feature was written to remove, reproduced on the Claude side.
 #
 # Codex deliberately has no text fallback. Its non-interactive transcript
 # mirrors commands, diffs, source, and quoted logs into stderr, so interrupt
@@ -519,11 +528,42 @@ claude_interrupt_marker_present() {
   local offset="${2:-0}"
   if [[ -f "$file" ]]; then
     if tail -c "+$((offset + 1))" "$file" 2>/dev/null |
-      grep -qiE '^[[:space:]]*task interrupted[[:space:]]*$'; then
+      grep -qiE '^task interrupted[[:space:]]*$'; then
       return 0
     fi
   fi
   return 1
+}
+
+# Codex session id for a handoff resume, read out of the pass's stderr log.
+#
+# Codex prints "session id: <id>" at column 0 in its header, before it runs any
+# work. The transcript that follows can quote, diff, or cat log files, so any
+# later "session id:" occurrence is transcript data, not control information.
+# Three rules keep quoted text out of the resume target (ralph-4i0):
+#
+#   1. the line must start at column 0 -- a Git diff context line begins with a
+#      space and an added line with '+';
+#   2. the first match wins -- the real header precedes the agent's own output;
+#   3. the value must be id-shaped -- one bare token of [A-Za-z0-9_-].
+#
+# Prints nothing when no valid header exists, so the caller falls back to
+# "exec resume --last".
+codex_session_id_from_log() {
+  local log_file="$1"
+  [[ -f "$log_file" ]] || return 0
+  awk '
+    /^session id:[[:space:]]*/ {
+      id = $0
+      sub(/^session id:[[:space:]]*/, "", id)
+      gsub(/[[:space:]]+$/, "", id)
+      sub(/\r$/, "", id)
+      if (id ~ /^[A-Za-z0-9_-]+$/) {
+        print id
+        exit
+      }
+    }
+  ' "$log_file"
 }
 
 # Authoritative outcome of one unattended agent invocation.
@@ -1007,10 +1047,8 @@ while :; do
           fi
           handoff_status=0
           codex_session_id=""
-          if [[ $USE_CODEX -eq 1 && -f "$ERROR_LOG" ]]; then
-            codex_session_id="$(
-              awk -F 'session id:' '/session id:/ {id=$2} END {gsub(/^[[:space:]]+|[[:space:]]+$/,"",id); print id}' "$ERROR_LOG"
-            )"
+          if [[ $USE_CODEX -eq 1 ]]; then
+            codex_session_id="$(codex_session_id_from_log "$ERROR_LOG")"
           fi
           {
             echo ""
@@ -1052,12 +1090,7 @@ while :; do
         else
           echo "Running handoff..."
           if [[ $USE_CODEX -eq 1 ]]; then
-            codex_session_id=""
-            if [[ -f "$ERROR_LOG" ]]; then
-              codex_session_id="$(
-                awk -F 'session id:' '/session id:/ {id=$2} END {gsub(/^[[:space:]]+|[[:space:]]+$/,"",id); print id}' "$ERROR_LOG"
-              )"
-            fi
+            codex_session_id="$(codex_session_id_from_log "$ERROR_LOG")"
             handoff_codex_flags=("${PERM_CODEX_FLAGS[@]}")
             handoff_status=0
             error_offset=0
